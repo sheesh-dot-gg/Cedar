@@ -87,6 +87,103 @@
     return Boolean(repo && token && repo.includes('/'));
   }
 
+  function getEffectiveSyncState() {
+    const lsSha = localStorage.getItem(STORAGE_KEYS.LAST_SHA) || '';
+    const lsRev = parseInt(localStorage.getItem(STORAGE_KEYS.LAST_REV) || '0', 10) || 0;
+    const lsTime = localStorage.getItem(STORAGE_KEYS.LAST_TIME) || '';
+
+    const cfg = (typeof window !== 'undefined' && window.projectConfig && typeof window.projectConfig === 'object')
+      ? window.projectConfig
+      : null;
+    const { repo } = getCredentials();
+    const cfgMatchesRepo = !cfg || !cfg.githubLastSyncedRepo || !repo || cfg.githubLastSyncedRepo === repo;
+    const cfgSha = (cfg && cfgMatchesRepo && typeof cfg.githubLastSyncedSha === 'string') ? cfg.githubLastSyncedSha : '';
+    const cfgRev = (cfg && cfgMatchesRepo) ? (parseInt(cfg.githubLastSyncedRev || '0', 10) || 0) : 0;
+    const cfgTime = (cfg && cfgMatchesRepo && typeof cfg.githubLastSyncedTime === 'string') ? cfg.githubLastSyncedTime : '';
+
+    if (cfgRev > lsRev || (!lsSha && cfgSha)) {
+      const rev = Math.max(cfgRev, lsRev);
+      const sha = cfgSha || lsSha;
+      const time = cfgTime || lsTime;
+      if (sha) localStorage.setItem(STORAGE_KEYS.LAST_SHA, sha);
+      if (rev > 0) localStorage.setItem(STORAGE_KEYS.LAST_REV, String(rev));
+      if (time) localStorage.setItem(STORAGE_KEYS.LAST_TIME, time);
+      return { sha, rev, time };
+    }
+
+    return {
+      sha: lsSha || cfgSha,
+      rev: Math.max(lsRev, cfgRev),
+      time: lsTime || cfgTime
+    };
+  }
+
+  function recordSyncedState(sha, rev, timeIso = null, persistProject = true) {
+    const revNum = Math.max(0, parseInt(rev || '0', 10) || 0);
+    const effectiveTime = timeIso || new Date().toISOString();
+    const { repo } = getCredentials();
+
+    if (sha) {
+      localStorage.setItem(STORAGE_KEYS.LAST_SHA, sha);
+    }
+    localStorage.setItem(STORAGE_KEYS.LAST_REV, String(revNum));
+    localStorage.setItem(STORAGE_KEYS.LAST_TIME, effectiveTime);
+
+    if (typeof window !== 'undefined' && window.projectConfig && typeof window.projectConfig === 'object') {
+      if (sha) {
+        window.projectConfig.githubLastSyncedSha = sha;
+      }
+      window.projectConfig.githubLastSyncedRev = revNum;
+      window.projectConfig.githubLastSyncedTime = effectiveTime;
+      window.projectConfig.githubLastSyncedDevice = getDeviceName();
+      if (repo) {
+        window.projectConfig.githubLastSyncedRepo = repo;
+      }
+      if (persistProject && typeof window.saveProjectToStorage === 'function') {
+        try {
+          window.saveProjectToStorage({ silent: true });
+        } catch (e) {}
+      }
+    }
+  }
+
+  function clearSyncedState() {
+    localStorage.removeItem(STORAGE_KEYS.LAST_SHA);
+    localStorage.removeItem(STORAGE_KEYS.LAST_REV);
+    localStorage.removeItem(STORAGE_KEYS.LAST_TIME);
+    if (typeof window !== 'undefined' && window.projectConfig && typeof window.projectConfig === 'object') {
+      delete window.projectConfig.githubLastSyncedSha;
+      delete window.projectConfig.githubLastSyncedRev;
+      delete window.projectConfig.githubLastSyncedTime;
+      delete window.projectConfig.githubLastSyncedDevice;
+      delete window.projectConfig.githubLastSyncedRepo;
+    }
+  }
+
+  function isLocalWorkspaceNewerOrSynced(remoteStatus) {
+    const isSheeshCloudSynced = Boolean(
+      typeof window !== 'undefined' &&
+      window.SheeshCloud &&
+      typeof window.SheeshCloud.getUser === 'function' &&
+      window.SheeshCloud.getUser()
+    );
+    if (isSheeshCloudSynced) return true;
+
+    if (!remoteStatus || !remoteStatus.lastSavedAt) return false;
+    const remoteTs = new Date(remoteStatus.lastSavedAt).getTime();
+    if (!Number.isFinite(remoteTs) || remoteTs <= 0) return false;
+
+    const cloudSyncTs = parseInt(localStorage.getItem('sheesh_cloud_last_sync') || '0', 10) || 0;
+    if (cloudSyncTs > remoteTs) return true;
+
+    const eff = getEffectiveSyncState();
+    const cfgSyncedTs = eff.time ? new Date(eff.time).getTime() : 0;
+    if (Number.isFinite(cfgSyncedTs) && cfgSyncedTs >= remoteTs && eff.rev >= (remoteStatus.revision || 0)) {
+      return true;
+    }
+    return false;
+  }
+
   let githubAutoSaveTimer = null;
 
   function saveCredentials(repo, token, branch = 'main') {
@@ -96,9 +193,7 @@
     const prevRepo = localStorage.getItem(STORAGE_KEYS.REPO) || '';
     const prevBranch = localStorage.getItem(STORAGE_KEYS.BRANCH) || 'main';
     if (prevRepo && (prevRepo !== cleanRepo || prevBranch !== effBranch)) {
-      localStorage.removeItem(STORAGE_KEYS.LAST_SHA);
-      localStorage.removeItem(STORAGE_KEYS.LAST_REV);
-      localStorage.removeItem(STORAGE_KEYS.LAST_TIME);
+      clearSyncedState();
     }
     localStorage.setItem(STORAGE_KEYS.REPO, cleanRepo);
     localStorage.setItem(STORAGE_KEYS.TOKEN, (token || '').trim());
@@ -121,9 +216,7 @@
     localStorage.removeItem(STORAGE_KEYS.REPO);
     localStorage.removeItem(STORAGE_KEYS.TOKEN);
     localStorage.removeItem(STORAGE_KEYS.BRANCH);
-    localStorage.removeItem(STORAGE_KEYS.LAST_SHA);
-    localStorage.removeItem(STORAGE_KEYS.LAST_REV);
-    localStorage.removeItem(STORAGE_KEYS.LAST_TIME);
+    clearSyncedState();
     updateSyncBadges();
   }
 
@@ -576,6 +669,9 @@
         window.currentDraft = window.drafts[0] || null;
       }
 
+      // Record sync state before saving projectConfig so Sheesh Cloud & Vault receive the updated baseline
+      recordSyncedState(remote.headSha, remote.revision || 1, new Date().toISOString(), false);
+
       if (typeof window.saveProjectToStorage === 'function') window.saveProjectToStorage();
       if (typeof window.saveDraftsToStorage === 'function') window.saveDraftsToStorage();
 
@@ -591,11 +687,6 @@
           appendPublishLog('Synced pulled GitHub state & media to local Vault folder', 'success', '✓');
         } catch (vErr) {}
       }
-
-      // Record sync state
-      localStorage.setItem(STORAGE_KEYS.LAST_SHA, remote.headSha);
-      localStorage.setItem(STORAGE_KEYS.LAST_REV, (remote.revision || 1).toString());
-      localStorage.setItem(STORAGE_KEYS.LAST_TIME, new Date().toISOString());
 
       // Refresh all UI views
       if (typeof window.updateCedarTitle === 'function') window.updateCedarTitle();
@@ -736,26 +827,30 @@
         }
       }
       const headSha = branchRef.object.sha;
-      const lastSyncedSha = localStorage.getItem(STORAGE_KEYS.LAST_SHA);
-      let baseRev = parseInt(localStorage.getItem(STORAGE_KEYS.LAST_REV) || '0', 10);
+      const syncState = getEffectiveSyncState();
+      const lastSyncedSha = syncState.sha;
+      let baseRev = syncState.rev;
       appendPublishLog(`Remote HEAD at ${String(headSha).slice(0, 7)} (local rev #${baseRev})`, 'info', '>');
 
-      // Collision Check: Only warn if a DIFFERENT Cedar device pushed a newer revision since our last sync
-      if (!isForce && lastSyncedSha && headSha !== lastSyncedSha) {
+      // Collision Check: Only warn on genuinely diverged non-cloud devices when remote is newer than our last synced baseline
+      if (!lastSyncedSha || headSha !== lastSyncedSha) {
         const remoteStatus = await getRemoteStatus();
-        if (remoteStatus && remoteStatus.revision > baseRev) {
-          baseRev = remoteStatus.revision;
+        const remoteRev = (remoteStatus && remoteStatus.revision) ? remoteStatus.revision : 0;
+        if (remoteRev > baseRev) {
+          baseRev = remoteRev;
         }
         const isDifferentDevice = Boolean(
+          lastSyncedSha &&
           remoteStatus &&
-          remoteStatus.revision > 0 &&
+          remoteRev > 0 &&
           remoteStatus.device &&
           remoteStatus.device !== 'GitHub' &&
           remoteStatus.device !== getDeviceName()
         );
-        const localRev = parseInt(localStorage.getItem(STORAGE_KEYS.LAST_REV) || '0', 10);
-        if (isDifferentDevice && remoteStatus.revision > localRev) {
-          appendPublishLog(`Remote revision #${remoteStatus.revision} from ${remoteStatus.device} is newer than local #${localRev}. Prompting conflict resolution...`, 'warn', '!');
+        const localRev = syncState.rev;
+        const workspaceSyncedViaCloud = isLocalWorkspaceNewerOrSynced(remoteStatus);
+        if (!isForce && lastSyncedSha && isDifferentDevice && remoteRev > localRev && !workspaceSyncedViaCloud) {
+          appendPublishLog(`Remote revision #${remoteRev} from ${remoteStatus.device} is newer than local #${localRev}. Prompting conflict resolution...`, 'warn', '!');
           const proceed = await showConflictModal(remoteStatus);
           if (!proceed) {
             appendPublishLog('Publish cancelled by user.', 'warn', '!');
@@ -764,11 +859,8 @@
             return false;
           }
         } else {
-          // Self-heal stale local SHA/revision (e.g. from same device or previous recovered push)
-          localStorage.setItem(STORAGE_KEYS.LAST_SHA, headSha);
-          if (baseRev > localRev) {
-            localStorage.setItem(STORAGE_KEYS.LAST_REV, String(baseRev));
-          }
+          // Self-heal stale local SHA/revision (e.g. same device, first sync, or synced via Sheesh Cloud)
+          recordSyncedState(headSha, baseRev, (remoteStatus && remoteStatus.lastSavedAt) || syncState.time || null, false);
         }
       }
 
@@ -1267,10 +1359,8 @@
         }
       }
 
-      // Update sync state
-      localStorage.setItem(STORAGE_KEYS.LAST_SHA, newCommitSha);
-      localStorage.setItem(STORAGE_KEYS.LAST_REV, currentRev.toString());
-      localStorage.setItem(STORAGE_KEYS.LAST_TIME, new Date().toISOString());
+      // Update sync state across localStorage + projectConfig + Sheesh Cloud
+      recordSyncedState(newCommitSha, currentRev, new Date().toISOString(), true);
       updateSyncBadges();
 
       appendPublishLog(`Published Rev #${currentRev} (${String(newCommitSha).slice(0, 7)}) to ${repo}@${branch}! (${activePaths.size} total files in live site)`, 'success', '✓');
@@ -1381,28 +1471,33 @@
       const remote = await getRemoteStatus();
       if (!remote) return;
 
-      const localSha = localStorage.getItem(STORAGE_KEYS.LAST_SHA);
-      const localRev = parseInt(localStorage.getItem(STORAGE_KEYS.LAST_REV) || '0', 10);
+      const syncState = getEffectiveSyncState();
+      const localSha = syncState.sha;
+      const localRev = syncState.rev;
       const isDifferentDevice = Boolean(
         remote.revision > 0 &&
         remote.device &&
         remote.device !== 'GitHub' &&
         remote.device !== getDeviceName()
       );
+      const workspaceSyncedViaCloud = isLocalWorkspaceNewerOrSynced(remote);
       const isOutdated = Boolean(
         localSha &&
         remote.headSha &&
         localSha !== remote.headSha &&
         isDifferentDevice &&
-        remote.revision > localRev
+        remote.revision > localRev &&
+        !workspaceSyncedViaCloud
       );
 
-      if (localSha && remote.headSha && localSha !== remote.headSha && !isOutdated) {
-        // Self-heal stale local SHA if remote commit came from this same device
-        localStorage.setItem(STORAGE_KEYS.LAST_SHA, remote.headSha);
-        if (remote.revision > localRev) {
-          localStorage.setItem(STORAGE_KEYS.LAST_REV, String(remote.revision));
-        }
+      if (remote.headSha && (!localSha || (localSha !== remote.headSha && !isOutdated))) {
+        // Self-heal stale local SHA/revision if remote commit came from same device or cloud-synced workspace
+        recordSyncedState(
+          remote.headSha,
+          Math.max(remote.revision || 0, localRev),
+          remote.lastSavedAt || syncState.time || null,
+          false
+        );
       }
 
       const pill = document.getElementById('github-freshness-pill');
@@ -1632,7 +1727,7 @@
     ensurePublishTerminalDOM();
     const configured = isConfigured();
     const { repo, branch } = getCredentials();
-    const lastTime = localStorage.getItem(STORAGE_KEYS.LAST_TIME);
+    const lastTime = getEffectiveSyncState().time;
 
     // Settings / Export pane badge
     const badge = document.getElementById('settings-github-sync-pill');
@@ -2015,9 +2110,7 @@
         const prevRepo = localStorage.getItem(STORAGE_KEYS.REPO) || '';
         const prevBranch = localStorage.getItem(STORAGE_KEYS.BRANCH) || 'main';
         if (prevRepo && (prevRepo !== cleanRepo || prevBranch !== effBranch)) {
-          localStorage.removeItem(STORAGE_KEYS.LAST_SHA);
-          localStorage.removeItem(STORAGE_KEYS.LAST_REV);
-          localStorage.removeItem(STORAGE_KEYS.LAST_TIME);
+          clearSyncedState();
         }
 
         localStorage.setItem(STORAGE_KEYS.REPO, cleanRepo);

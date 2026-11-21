@@ -811,13 +811,23 @@
       targetPane.style.display = 'flex';
       targetPane.classList.add('active');
     }
+    if (typeof window.updateSidebarToggleState === 'function') {
+      const dashSidebar = document.getElementById('dash-sidebar');
+      window.updateSidebarToggleState(Boolean(dashSidebar && dashSidebar.classList.contains('collapsed')));
+    }
   }
   window.exitSettingsView = exitSettingsView;
 
   function updateSettingsBackButton() {
-    const btn = document.getElementById('btn-settings-back');
-    const labelEl = document.getElementById('settings-toc-back-label');
-    if (!btn && !labelEl) return;
+    const btns = [
+      document.getElementById('btn-settings-back'),
+      document.getElementById('btn-settings-back-mobile')
+    ].filter(Boolean);
+    const labelEls = [
+      document.getElementById('settings-toc-back-label'),
+      document.getElementById('settings-mobile-back-label')
+    ].filter(Boolean);
+    if (btns.length === 0 && labelEls.length === 0) return;
     const prev = getPreviousCedarPage();
     let displayLabel = 'Back to Home';
     let targetHash = '#home';
@@ -827,10 +837,10 @@
       displayLabel = prev.label || ('Back to ' + prev.type.charAt(0).toUpperCase() + prev.type.slice(1));
     }
 
-    if (labelEl) {
+    labelEls.forEach((labelEl) => {
       labelEl.textContent = displayLabel;
-    }
-    if (btn) {
+    });
+    btns.forEach((btn) => {
       btn.setAttribute('title', displayLabel);
       btn.setAttribute('aria-label', displayLabel);
       btn.setAttribute('data-target-hash', targetHash);
@@ -840,7 +850,7 @@
         e.stopPropagation();
         exitSettingsView();
       };
-    }
+    });
   }
 
   function exitExportView() {
@@ -1001,11 +1011,18 @@
     const topSettingsBtn = e.target.closest('#btn-topbar-settings');
     if (topSettingsBtn) {
       e.preventDefault();
+      e.stopPropagation();
       if (!window._suppressSettingsReopen) {
         const paneSettings = document.getElementById('pane-settings');
-        if (paneSettings && paneSettings.style.display !== 'none') {
+        const isSettingsOpen = window.currentDashboardTab === 'settings' ||
+          document.body.classList.contains('settings-view-active') ||
+          (paneSettings && paneSettings.style.display !== 'none');
+        if (isSettingsOpen) {
           exitSettingsView();
         } else {
+          if (typeof window.closeMobileSidebar === 'function') {
+            window.closeMobileSidebar();
+          }
           navigateTo('settings');
         }
       }
@@ -1178,7 +1195,7 @@
     }
 
     document.body.classList.remove('designer-studio-active');
-    document.body.classList.remove('settings-view-active');
+    document.body.classList.toggle('settings-view-active', tabName === 'settings');
     if (tabName !== 'settings') {
       const paneSettings = document.getElementById('pane-settings');
       if (paneSettings) {
@@ -1240,6 +1257,16 @@
         btn.classList.remove('parent-active');
       }
     });
+    const topbarSettingsBtn = document.getElementById('btn-topbar-settings');
+    if (topbarSettingsBtn) {
+      topbarSettingsBtn.classList.toggle('active', tabName === 'settings');
+    }
+    if (tabName === 'settings') {
+      document.documentElement.style.setProperty('--active-sidebar-width', '0px');
+    } else if (typeof window.updateSidebarToggleState === 'function') {
+      const dashSidebar = document.getElementById('dash-sidebar');
+      window.updateSidebarToggleState(Boolean(dashSidebar && dashSidebar.classList.contains('collapsed')));
+    }
     document.querySelectorAll('.dash-pane').forEach(pane => {
       pane.style.display = 'none';
       pane.classList.remove('active');

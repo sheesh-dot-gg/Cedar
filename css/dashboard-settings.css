@@ -1421,5 +1421,46 @@ select.cedar-custom-select option {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 
+/* Distraction-Free Settings Mode: Hide Topbar, Sidebar & Backdrop across Desktop & Mobile */
+body.settings-view-active {
+  --active-sidebar-width: 0px !important;
+}
+
+body.settings-view-active .dash-sidebar,
+body.settings-view-active .sidebar,
+body.settings-view-active .dash-topbar,
+body.settings-view-active .sidebar-mobile-backdrop {
+  display: none !important;
+}
+
+body.settings-view-active .dash-main-wrap {
+  width: 100vw !important;
+  max-width: 100vw !important;
+}
+
+body.settings-view-active .dash-main-content {
+  padding: 2rem 2rem !important;
+}
+
+.settings-mobile-back-wrap {
+  display: none;
+}
+
+@media (max-width: 1040px) {
+  .settings-mobile-back-wrap {
+    display: flex;
+    margin-bottom: 0.25rem;
+  }
+  .settings-mobile-back-btn {
+    width: auto;
+  }
+}
+
+@media (max-width: 768px) {
+  body.settings-view-active .dash-main-content {
+    padding: 1rem 0.85rem !important;
+  }
+}
+
 
 

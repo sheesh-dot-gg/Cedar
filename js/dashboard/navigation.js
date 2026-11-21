@@ -113,8 +113,9 @@
       const btnSidebarToggle = document.getElementById('sidebar-toggle-btn') || document.getElementById('btn-dash-sidebar-toggle');
       const sidebarToggleText = btnSidebarToggle?.querySelector('.sidebar-toggle-text') || btnSidebarToggle?.querySelector('.dash-sidebar-toggle-text');
       
+      const isSettingsActive = document.body.classList.contains('settings-view-active');
       const width = window.innerWidth;
-      const effectiveWidth = width <= 768 ? '0px' : ((isCollapsed || (width <= 870 && !dashSidebar?.classList.contains('manually-expanded'))) ? '64px' : '155px');
+      const effectiveWidth = (isSettingsActive || width <= 768) ? '0px' : ((isCollapsed || (width <= 870 && !dashSidebar?.classList.contains('manually-expanded'))) ? '64px' : '155px');
       document.documentElement.style.setProperty('--active-sidebar-width', effectiveWidth);
 
       if (!dashSidebar) return;
@@ -222,8 +223,9 @@
     // Window resize handler to keep sidebar width CSS variable and drawer state synced
     window.addEventListener('resize', () => {
       const isCollapsed = dashSidebar ? dashSidebar.classList.contains('collapsed') : false;
+      const isSettingsActive = document.body.classList.contains('settings-view-active');
       const width = window.innerWidth;
-      const effectiveWidth = width <= 768 ? '0px' : ((isCollapsed || (width <= 870 && !dashSidebar?.classList.contains('manually-expanded'))) ? '64px' : '155px');
+      const effectiveWidth = (isSettingsActive || width <= 768) ? '0px' : ((isCollapsed || (width <= 870 && !dashSidebar?.classList.contains('manually-expanded'))) ? '64px' : '155px');
       document.documentElement.style.setProperty('--active-sidebar-width', effectiveWidth);
       if (width > 768 && dashSidebar && dashSidebar.classList.contains('mobile-open')) {
         closeMobileSidebar();
@@ -315,8 +317,8 @@
 
     // 1. Tab buttons (both expanded and mini items)
     document.querySelectorAll('[data-dash-tab]').forEach(btn => {
+      if (btn.id === 'btn-topbar-settings' || btn.dataset.dashTab === 'settings') return;
       btn.addEventListener('click', () => {
-        if (btn.dataset.dashTab === 'settings' && window._suppressSettingsReopen) return;
         navigateTo(btn.dataset.dashTab);
         if (window.innerWidth <= 768) closeMobileSidebar();
       });

@@ -223,6 +223,8 @@
   let pendingInviteCode = '';
   let pendingInviteLabel = '';
   let pendingInvitePassword = '';
+  let invitePasswordUnlocked = false;
+  let verifiedInvitePassword = '';
   let topPopupHideTimer = null;
   let syncDebounceTimer = null;
   let isPullingFromCloud = false;
@@ -1098,20 +1100,48 @@
 
   function ensureInvitePasswordFieldsInDom() {
     const regForm = document.getElementById('sheesh-form-register');
-    if (regForm && !document.getElementById('sheesh-register-invite-password')) {
-      const userInp = document.getElementById('sheesh-register-username');
-      const userGroup = userInp ? userInp.closest('.sheesh-field-group') : null;
-      const passGroup = document.createElement('div');
-      passGroup.className = 'sheesh-field-group';
-      passGroup.id = 'sheesh-invite-password-group';
-      passGroup.innerHTML = `
-        <label class="form-label" for="sheesh-register-invite-password">Invite Password</label>
-        <input type="text" id="sheesh-register-invite-password" class="form-input" spellcheck="false" autocomplete="off" style="font-family: var(--font-mono, monospace);">
-      `;
-      if (userGroup && userGroup.parentNode) {
-        userGroup.parentNode.insertBefore(passGroup, userGroup);
-      } else {
-        regForm.insertBefore(passGroup, regForm.firstChild);
+    if (regForm) {
+      let stepPassword = document.getElementById('sheesh-invite-step-password');
+      let stepAccount = document.getElementById('sheesh-invite-step-account');
+      if (!stepAccount) {
+        stepAccount = document.createElement('div');
+        stepAccount.id = 'sheesh-invite-step-account';
+        stepAccount.className = 'sheesh-auth-step';
+        stepAccount.style.cssText = 'display: none; flex-direction: column; gap: 0.9rem;';
+        const children = Array.from(regForm.children);
+        for (const child of children) {
+          if (child.id === 'sheesh-register-callout' || child.id === 'sheesh-invite-code-group' || child.id === 'sheesh-invite-step-password' || child.id === 'sheesh-invite-password-group') {
+            continue;
+          }
+          stepAccount.appendChild(child);
+        }
+        regForm.appendChild(stepAccount);
+      }
+      if (!stepPassword) {
+        stepPassword = document.createElement('div');
+        stepPassword.id = 'sheesh-invite-step-password';
+        stepPassword.className = 'sheesh-auth-step';
+        stepPassword.style.cssText = 'display: flex; flex-direction: column; gap: 0.9rem;';
+        let passGroup = document.getElementById('sheesh-invite-password-group');
+        if (!passGroup) {
+          passGroup = document.createElement('div');
+          passGroup.className = 'sheesh-field-group';
+          passGroup.id = 'sheesh-invite-password-group';
+          passGroup.innerHTML = `
+            <label class="form-label" for="sheesh-register-invite-password">Invite Password</label>
+            <input type="text" id="sheesh-register-invite-password" class="form-input" spellcheck="false" autocomplete="off" style="font-family: var(--font-mono, monospace);">
+          `;
+        }
+        stepPassword.appendChild(passGroup);
+        if (!document.getElementById('btn-sheesh-verify-invite-password')) {
+          const continueBtn = document.createElement('button');
+          continueBtn.type = 'submit';
+          continueBtn.className = 'btn btn-primary sheesh-submit-btn';
+          continueBtn.id = 'btn-sheesh-verify-invite-password';
+          continueBtn.innerHTML = '<span>Continue</span>';
+          stepPassword.appendChild(continueBtn);
+        }
+        regForm.insertBefore(stepPassword, stepAccount);
       }
     }
 
@@ -1299,18 +1329,27 @@
       const calloutTitle = document.getElementById('sheesh-register-callout-title');
       const calloutDesc = document.getElementById('sheesh-register-callout-desc');
       const inviteGroup = document.getElementById('sheesh-invite-code-group');
+      const stepPasswordEl = document.getElementById('sheesh-invite-step-password');
+      const stepAccountEl = document.getElementById('sheesh-invite-step-account');
       const invitePassGroup = document.getElementById('sheesh-invite-password-group');
       const invitePassInp = document.getElementById('sheesh-register-invite-password');
       const submitRegLabel = document.getElementById('btn-sheesh-submit-register-label');
+      const needsPasswordGate = Boolean(!needsBootstrap && pendingInviteCode && !invitePasswordUnlocked);
 
       if (inviteGroup) inviteGroup.style.display = 'none';
-      if (invitePassGroup) invitePassGroup.style.display = needsBootstrap ? 'none' : 'block';
-      if (invitePassInp) invitePassInp.required = !needsBootstrap;
+      if (stepPasswordEl) stepPasswordEl.style.display = needsPasswordGate ? 'flex' : 'none';
+      if (stepAccountEl) stepAccountEl.style.display = needsPasswordGate ? 'none' : 'flex';
+      if (invitePassGroup) invitePassGroup.style.display = needsPasswordGate ? 'flex' : 'none';
+      if (invitePassInp) invitePassInp.required = needsPasswordGate;
 
       if (needsBootstrap) {
         if (calloutTitle) calloutTitle.textContent = 'First-Time Server Setup';
         if (calloutDesc) calloutDesc.remove();
         if (submitRegLabel) submitRegLabel.textContent = 'Create Account';
+      } else if (needsPasswordGate) {
+        if (calloutTitle) calloutTitle.textContent = "You're Invited! Enter Invite Password";
+        if (calloutDesc) calloutDesc.remove();
+        if (submitRegLabel) submitRegLabel.textContent = 'Create Account & Sign In';
       } else {
         if (calloutTitle) {
           calloutTitle.textContent = pendingInviteLabel
@@ -2576,6 +2615,8 @@
           pendingInviteCode = '';
           pendingInviteLabel = '';
           pendingInvitePassword = '';
+          invitePasswordUnlocked = false;
+          verifiedInvitePassword = '';
           switchAuthMode('login');
           showAlert('This invite link is invalid or has already been claimed.');
         } else if (needsBootstrap || pendingInviteCode) {
@@ -2583,6 +2624,10 @@
             const parsed = parseInviteLabelAndPassword(st.inviteLabel, pendingInviteCode, st.invitePassword);
             pendingInviteLabel = parsed.name;
             pendingInvitePassword = parsed.password;
+            const expectedPass = pendingInvitePassword || getInvitePasswordMap()[pendingInviteCode] || '';
+            if (!expectedPass) {
+              invitePasswordUnlocked = true;
+            }
           }
           currentUser = null;
           switchAuthMode('register');
@@ -2597,6 +2642,10 @@
         }
       }
       renderModalState();
+      if (pendingInviteCode && !needsBootstrap && !invitePasswordUnlocked) {
+        const passInp = document.getElementById('sheesh-register-invite-password');
+        if (passInp) passInp.focus();
+      }
     }
   }
 
@@ -2789,14 +2838,71 @@
           showAlert('Please enter your invite code.');
           return;
         }
-        if (!needsBootstrap) {
+
+        // Step 1: Verify the URL invite password first before revealing account creation fields
+        if (!needsBootstrap && !invitePasswordUnlocked) {
           if (!invitePassword) {
             showAlert('Please enter the short invite password for this invite link.');
+            const passInp = document.getElementById('sheesh-register-invite-password');
+            if (passInp) passInp.focus();
             return;
           }
-          const expectedPass = pendingInvitePassword || getInvitePasswordMap()[inviteCode] || '';
+          let expectedPass = pendingInvitePassword || getInvitePasswordMap()[inviteCode] || '';
+          if (!expectedPass) {
+            const verifyBtn = document.getElementById('btn-sheesh-verify-invite-password');
+            if (verifyBtn) verifyBtn.disabled = true;
+            try {
+              const st = await apiRequest(`/status?invite=${encodeURIComponent(inviteCode)}`);
+              needsBootstrap = Boolean(st && st.needsBootstrap);
+              if (st && st.inviteValid === false) {
+                pendingInviteCode = '';
+                pendingInviteLabel = '';
+                pendingInvitePassword = '';
+                invitePasswordUnlocked = false;
+                verifiedInvitePassword = '';
+                renderModalState();
+                switchAuthMode('login');
+                showAlert('This invite link is invalid or has already been claimed.');
+                return;
+              }
+              if (st) {
+                const parsed = parseInviteLabelAndPassword(st.inviteLabel, inviteCode, st.invitePassword);
+                pendingInviteLabel = parsed.name;
+                pendingInvitePassword = parsed.password;
+                expectedPass = pendingInvitePassword || getInvitePasswordMap()[inviteCode] || '';
+              }
+            } catch (_) {
+            } finally {
+              if (verifyBtn) verifyBtn.disabled = false;
+            }
+          }
           if (expectedPass && invitePassword !== expectedPass && invitePassword.toLowerCase() !== expectedPass.toLowerCase()) {
             showAlert('Incorrect invite password. Please check the short password given to you with this invite link.');
+            const passInp = document.getElementById('sheesh-register-invite-password');
+            if (passInp) {
+              passInp.focus();
+              passInp.select();
+            }
+            return;
+          }
+          verifiedInvitePassword = invitePassword;
+          invitePasswordUnlocked = true;
+          showAlert('');
+          renderModalState();
+          const userInp = document.getElementById('sheesh-register-username');
+          if (userInp) userInp.focus();
+          return;
+        }
+
+        const effectiveInvitePassword = verifiedInvitePassword || invitePassword;
+        if (!needsBootstrap && !effectiveInvitePassword) {
+          const expectedPass = pendingInvitePassword || getInvitePasswordMap()[inviteCode] || '';
+          if (expectedPass) {
+            invitePasswordUnlocked = false;
+            renderModalState();
+            showAlert('Please enter the short invite password for this invite link.');
+            const passInp = document.getElementById('sheesh-register-invite-password');
+            if (passInp) passInp.focus();
             return;
           }
         }
@@ -2815,7 +2921,7 @@
           const endpoint = needsBootstrap ? '/auth/bootstrap' : '/auth/claim-invite';
           const res = await apiRequest(endpoint, {
             method: 'POST',
-            body: { inviteCode, username: rawUsername, invitePassword, passphrase, persistent: remember }
+            body: { inviteCode, username: rawUsername, invitePassword: effectiveInvitePassword, passphrase, persistent: remember }
           });
           setUsernameCasingInMap(rawUsername, inviteCode);
           const parsedResLabel = parseInviteLabelAndPassword(res.user && res.user.label, inviteCode).name;
@@ -2824,6 +2930,8 @@
           pendingInviteCode = '';
           pendingInviteLabel = '';
           pendingInvitePassword = '';
+          invitePasswordUnlocked = false;
+          verifiedInvitePassword = '';
           try {
             const url = new URL(window.location.href);
             if (url.searchParams.has('invite')) {
@@ -2851,6 +2959,13 @@
             window.location.href = getAccountHubUrl();
           }
         } catch (err) {
+          if (!needsBootstrap && /invite password/i.test(String(err && err.message || ''))) {
+            invitePasswordUnlocked = false;
+            verifiedInvitePassword = '';
+            renderModalState();
+            const passInp = document.getElementById('sheesh-register-invite-password');
+            if (passInp) passInp.focus();
+          }
           showAlert(err.message);
         } finally {
           if (btn) btn.disabled = false;
@@ -3070,6 +3185,8 @@
         const inv = params.get('invite');
         if (inv && inv.trim()) {
           pendingInviteCode = normalizeInviteCode(inv.trim());
+          invitePasswordUnlocked = false;
+          verifiedInvitePassword = '';
           const invInput = document.getElementById('sheesh-register-invite');
           if (invInput) invInput.value = pendingInviteCode;
         }

@@ -1800,7 +1800,7 @@ Mozilla Firefox does not allow web pages to invoke browser directory pickers dir
           <!-- Claim Invite Form -->
           <form id="sheesh-form-register" class="sheesh-auth-form" style="display: none;" autocomplete="off">
             <div class="sheesh-invite-callout" id="sheesh-register-callout">
-              <strong id="sheesh-register-callout-title" style="margin-bottom: 0;">You're Invited! Create Your Account</strong>
+              <strong id="sheesh-register-callout-title" style="margin-bottom: 0;">You're Invited! Enter Invite Password</strong>
             </div>
 
             <div class="sheesh-field-group" id="sheesh-invite-code-group" style="display: none;">
@@ -1808,41 +1808,54 @@ Mozilla Firefox does not allow web pages to invoke browser directory pickers dir
               <input type="text" id="sheesh-register-invite" class="form-input" readonly spellcheck="false" style="font-family: var(--font-mono, monospace);">
             </div>
 
-            <div class="sheesh-field-group">
-              <label class="form-label" for="sheesh-register-username">Pick a Username</label>
-              <input type="text" id="sheesh-register-username" class="form-input" spellcheck="false" maxlength="24">
+            <div id="sheesh-invite-step-password" class="sheesh-auth-step" style="display: flex; flex-direction: column; gap: 0.9rem;">
+              <div class="sheesh-field-group" id="sheesh-invite-password-group">
+                <label class="form-label" for="sheesh-register-invite-password">Invite Password</label>
+                <input type="text" id="sheesh-register-invite-password" class="form-input" spellcheck="false" autocomplete="off" style="font-family: var(--font-mono, monospace);">
+              </div>
+
+              <button type="submit" class="btn btn-primary sheesh-submit-btn" id="btn-sheesh-verify-invite-password">
+                <span>Continue</span>
+              </button>
             </div>
 
-            <div class="sheesh-field-group">
-              <label class="form-label">Your 3-Word Passphrase</label>
-              <div class="sheesh-passphrase-roller-box">
-                <code class="sheesh-rolled-phrase" id="sheesh-rolled-passphrase">Velvet4-Waffle3-Ranger8</code>
-                <div class="sheesh-roller-actions">
-                  <button type="button" class="btn btn-sm btn-secondary" id="btn-sheesh-roll-passphrase">🎲 Roll Another</button>
-                  <button type="button" class="btn btn-sm btn-secondary" id="btn-sheesh-copy-passphrase">
-                    <span id="btn-sheesh-copy-passphrase-label">Copy</span>
-                  </button>
+            <div id="sheesh-invite-step-account" class="sheesh-auth-step" style="display: none; flex-direction: column; gap: 0.9rem;">
+              <div class="sheesh-field-group">
+                <label class="form-label" for="sheesh-register-username">Pick a Username</label>
+                <input type="text" id="sheesh-register-username" class="form-input" spellcheck="false" maxlength="24">
+              </div>
+
+              <div class="sheesh-field-group">
+                <label class="form-label">Your 3-Word Passphrase</label>
+                <div class="sheesh-passphrase-roller-box">
+                  <code class="sheesh-rolled-phrase" id="sheesh-rolled-passphrase">Velvet4-Waffle3-Ranger8</code>
+                  <div class="sheesh-roller-actions">
+                    <button type="button" class="btn btn-sm btn-secondary" id="btn-sheesh-roll-passphrase">🎲 Roll Another</button>
+                    <button type="button" class="btn btn-sm btn-secondary" id="btn-sheesh-copy-passphrase">
+                      <span id="btn-sheesh-copy-passphrase-label">Copy</span>
+                    </button>
+                  </div>
                 </div>
               </div>
+
+              <label class="sheesh-checkbox-row" for="sheesh-register-confirm-saved">
+                <input type="checkbox" id="sheesh-register-confirm-saved">
+                <div>
+                  <strong>I saved or memorized my 3-word passphrase</strong>
+                </div>
+              </label>
+
+              <label class="sheesh-checkbox-row" for="sheesh-register-remember">
+                <input type="checkbox" id="sheesh-register-remember" checked>
+                <div>
+                  <strong>Keep me signed in on this device</strong>
+                </div>
+              </label>
+
+              <button type="submit" class="btn btn-primary sheesh-submit-btn" id="btn-sheesh-submit-register">
+                <span id="btn-sheesh-submit-register-label">Create Account &amp; Sign In</span>
+              </button>
             </div>
-
-            <label class="sheesh-checkbox-row" for="sheesh-register-confirm-saved">
-              <input type="checkbox" id="sheesh-register-confirm-saved">
-              <div>
-                <strong>I saved or memorized my 3-word passphrase</strong>
-              </div>
-            </label>
-
-            <label class="sheesh-checkbox-row" for="sheesh-register-remember">
-              <input type="checkbox" id="sheesh-register-remember" checked>
-              <div>
-                <strong>Keep me signed in on this device</strong>
-              </div>
-            </label>
-
-            <button type="submit" class="btn btn-primary sheesh-submit-btn" id="btn-sheesh-submit-register">
-              <span id="btn-sheesh-submit-register-label">Create Account &amp; Sign In</span>
-            </button>
           </form>
         </div>
 

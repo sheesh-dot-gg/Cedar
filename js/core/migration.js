@@ -175,7 +175,8 @@
     configObj.buildToken = CURRENT_BUILD_TOKEN;
     configObj.name = configObj.name || inspection.siteTitle || 'Cedar';
     configObj.subtitle = configObj.subtitle || inspection.siteSubtitle || '';
-    configObj.description = configObj.description || 'Cedar Studio';
+    const rawMigratedDesc = String(configObj.description || '').trim();
+    configObj.description = /^(cedar studio|drop-in blog engine)$/i.test(rawMigratedDesc) ? '' : rawMigratedDesc;
     configObj.baseUrl = (configObj.baseUrl && configObj.baseUrl !== '/posts/' && configObj.baseUrl !== '/pages/') ? configObj.baseUrl : '/blog/';
     configObj.defaultAuthor = configObj.defaultAuthor || (typeof localStorage !== 'undefined' ? (localStorage.getItem('cedar_active_author') || '') : '');
     configObj.defaultCategory = configObj.defaultCategory || 'Uncategorized';
@@ -213,6 +214,7 @@
     // Normalize branding
     configObj.design.branding = configObj.design.branding || {};
     configObj.design.branding.siteTitle = configObj.name;
+    configObj.design.branding.description = configObj.description || '';
     configObj.design.branding.tagline = configObj.subtitle;
     configObj.design.branding.generalLogo = configObj.design.branding.generalLogo || '';
     configObj.design.branding.tabLogo = configObj.design.branding.tabLogo || '';

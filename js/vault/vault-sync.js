@@ -2188,7 +2188,7 @@ ${window.currentDraft.markdown || ''}` : ((typeof window.generateMarkdownWithFro
 
         name: window.projectConfig.name,
 
-        description: window.projectConfig.description || 'Drop-in Blog Engine',
+        description: /^(cedar studio|drop-in blog engine)$/i.test(String(window.projectConfig.description || '').trim()) ? '' : (window.projectConfig.description || ''),
 
         baseUrl: window.projectConfig.baseUrl,
 

@@ -1400,24 +1400,30 @@
     const cleanItemTitle = isItem ? String(item.title || 'Untitled').trim() : '';
     const ogTitle = cleanItemTitle || String(options.ogTitle || options.pageTitle || ogSiteName).trim();
 
+    const isLegacyPlaceholderDesc = (val) => /^(cedar studio|drop-in blog engine)$/i.test(String(val || '').trim());
+    const cleanSocialDesc = (val) => {
+      const s = String(val || '').trim();
+      return (!s || isLegacyPlaceholderDesc(s)) ? '' : s;
+    };
+    const cfgDesc = cleanSocialDesc(brand.description) || cleanSocialDesc(cfg.description);
+
     let ogDescription = '';
     if (isItem) {
       const isAboutCedar = item.id === 'page_about_cedar' || item.slug === 'about-cedar';
-      if (item.customDesc && String(item.customDesc).trim()) {
-        ogDescription = String(item.customDesc).trim();
-      } else if (isAboutCedar) {
-        ogDescription = 'A focused, offline-first Wizzy Wig authoring and static blog publishing tool.';
-      } else if (item.subtitle && item.showSubtitle !== false && String(item.subtitle).trim()) {
-        ogDescription = String(item.subtitle).trim();
-      } else if (item.excerpt && String(item.excerpt).trim()) {
-        ogDescription = String(item.excerpt).trim();
-      } else {
-        ogDescription = extractPlainExcerptForSocial(item.proseHtml || item.markdown || '');
-      }
-    }
-    if (!ogDescription) {
-      const cfgDesc = (cfg.description && cfg.description !== 'Cedar Studio') ? String(cfg.description).trim() : '';
-      ogDescription = String(options.metaDesc || cfgDesc || tagline || `Published on ${ogSiteName}`).trim();
+      ogDescription =
+        cleanSocialDesc(item.customDesc) ||
+        (isAboutCedar ? 'A focused, offline-first Wizzy Wig authoring and static blog publishing tool.' : '') ||
+        cleanSocialDesc(item.subtitle) ||
+        cleanSocialDesc(item.excerpt) ||
+        cfgDesc ||
+        cleanSocialDesc(extractPlainExcerptForSocial(item.proseHtml || item.markdown || '')) ||
+        cleanSocialDesc(options.metaDesc) ||
+        cleanSocialDesc(tagline);
+    } else {
+      ogDescription =
+        cleanSocialDesc(options.metaDesc) ||
+        cfgDesc ||
+        cleanSocialDesc(tagline);
     }
 
     let rawImage = options.overrideImage || '';
@@ -1507,14 +1513,14 @@
     const oembedUrl = (isArticle && options.oembedPath) ? toSocialUrl(options.oembedPath) : '';
 
     const metaLines = [
-      `  <meta name="description" id="meta-description" content="${escapeHtml(ogDescription)}">`,
+      ogDescription ? `  <meta name="description" id="meta-description" content="${escapeHtml(ogDescription)}">` : '',
       authorName ? `  <meta name="author" content="${escapeHtml(authorName)}">` : '',
       themeColor ? `  <meta name="theme-color" content="${escapeHtml(themeColor)}">` : '',
       `  <meta property="og:site_name" content="${escapeHtml(ogSiteName)}">`,
       `  <meta property="og:type" content="${escapeHtml(ogType)}">`,
       `  <meta property="og:url" content="${escapeHtml(canonicalUrl)}">`,
       `  <meta property="og:title" content="${escapeHtml(ogTitle)}">`,
-      `  <meta property="og:description" content="${escapeHtml(ogDescription)}">`,
+      ogDescription ? `  <meta property="og:description" content="${escapeHtml(ogDescription)}">` : '',
       ogImage ? `  <meta property="og:image" content="${escapeHtml(ogImage)}">` : '',
       ogImage ? `  <meta property="og:image:alt" content="${escapeHtml(ogTitle)}">` : '',
       authorName ? `  <meta property="article:author" content="${escapeHtml(authorName)}">` : '',
@@ -1522,7 +1528,7 @@
       articleSection ? `  <meta property="article:section" content="${escapeHtml(articleSection)}">` : '',
       `  <meta name="twitter:card" content="${escapeHtml(twitterCard)}">`,
       `  <meta name="twitter:title" content="${escapeHtml(ogTitle)}">`,
-      `  <meta name="twitter:description" content="${escapeHtml(ogDescription)}">`,
+      ogDescription ? `  <meta name="twitter:description" content="${escapeHtml(ogDescription)}">` : '',
       ogImage ? `  <meta name="twitter:image" content="${escapeHtml(ogImage)}">` : '',
       oembedUrl ? `  <link rel="alternate" type="application/json+oembed" href="${escapeHtml(oembedUrl)}" title="${escapeHtml(ogTitle)}">` : ''
     ].filter(Boolean).join('\n');
@@ -1623,7 +1629,7 @@
     const showTitle = !isPage || draft.showTitle !== false;
     const showSubtitle = !isAboutCedar && (!isPage || draft.showSubtitle !== false);
     const slug = draft.slug || generateSlug(title);
-    const metaDesc = draft.customDesc || (isAboutCedar ? 'A focused, offline-first Wizzy Wig authoring and static blog publishing tool.' : (subtitle || title));
+    const metaDesc = draft.customDesc || (isAboutCedar ? 'A focused, offline-first Wizzy Wig authoring and static blog publishing tool.' : (subtitle || ''));
     const safeFormatDateDisplay = (d) => (typeof formatDateDisplay === 'function' ? formatDateDisplay(d) : (typeof formatDate === 'function' ? formatDate(d) : (d || '')));
     const pubDate = draft.date || draft.publishedDate;
     const pubDateDisplay = safeFormatDateDisplay(pubDate);
@@ -4687,7 +4693,9 @@ ${draft.markdown || ''}`;
   function generateRssFeedXml(publishedPosts, config) {
     const cfg = config || (typeof projectConfig !== 'undefined' ? projectConfig : (window.projectConfig || {}));
     const siteTitle = cfg.name || (cfg.design && cfg.design.branding && cfg.design.branding.siteTitle) || 'Cedar';
-    const siteDesc = cfg.description || cfg.subtitle || (cfg.design && cfg.design.branding && cfg.design.branding.tagline) || siteTitle;
+    const rawRssDesc = String((cfg.design && cfg.design.branding && cfg.design.branding.description) || cfg.description || '').trim();
+    const cleanRssDesc = /^(cedar studio|drop-in blog engine)$/i.test(rawRssDesc) ? '' : rawRssDesc;
+    const siteDesc = cleanRssDesc || cfg.subtitle || (cfg.design && cfg.design.branding && cfg.design.branding.tagline) || siteTitle;
     const rawDomain = (resolveEffectiveSiteDomain(cfg, { publishedPosts }) || cfg.domain || cfg.detectedDomain || (typeof resolveProjectDomain === 'function' ? resolveProjectDomain() : (typeof localStorage !== 'undefined' ? localStorage.getItem('cedar_user_domain') : '')) || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
     const domain = (!isLocalOrInvalidHost(rawDomain)) ? rawDomain : '';
     const rawAutoBase = (typeof window !== 'undefined' && typeof window.resolveAutoDetectedSiteBaseUrl === 'function')
@@ -4918,7 +4926,6 @@ ${itemsXml}
     const tagline = (brand.tagline !== undefined && brand.tagline !== null) ? brand.tagline : (cfg.subtitle || '');
     const defaultTitle = `Home — ${siteTitle}`;
     const pageTitle = options.pageTitle || defaultTitle;
-    const siteDesc = options.metaDesc || cfg.description || tagline || `Published on ${siteTitle}`;
     const isRssEnabled = Boolean(cfg.rssEnabled);
     const resolvedDomain = resolveEffectiveSiteDomain(cfg, options);
     const siteBase = resolvedDomain ? `https://${resolvedDomain}` : '';
@@ -4928,7 +4935,7 @@ ${itemsXml}
       canonicalPath,
       pageTitle,
       ogTitle: options.ogTitle,
-      metaDesc: siteDesc,
+      metaDesc: options.metaDesc || '',
       publishedPosts,
       oembedPath: options.oembedPath || '',
       detectedSiteUrl: options.detectedSiteUrl
@@ -6433,7 +6440,7 @@ ${socialMeta.metaLines}
         name: projectConfig.name,
         domain: projectConfig.domain || (typeof resolveProjectDomain === 'function' ? resolveProjectDomain() : '') || '',
         subtitle: projectConfig.subtitle || '',
-        description: projectConfig.description || 'Drop-in Blog Engine',
+        description: /^(cedar studio|drop-in blog engine)$/i.test(String(projectConfig.description || '').trim()) ? '' : (projectConfig.description || ''),
         baseUrl: projectConfig.baseUrl,
         defaultAuthor: projectConfig.defaultAuthor,
         authors: projectConfig.authors,

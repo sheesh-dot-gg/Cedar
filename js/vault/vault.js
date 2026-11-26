@@ -716,7 +716,7 @@
       buildToken: 'v150',
       name: window.projectConfig?.name || 'Cedar',
       subtitle: window.projectConfig?.subtitle || '',
-      description: window.projectConfig?.description || 'Drop-in Blog Engine',
+      description: /^(cedar studio|drop-in blog engine)$/i.test(String(window.projectConfig?.description || '').trim()) ? '' : (window.projectConfig?.description || ''),
       domain: window.projectConfig?.domain || '',
       blogPath: window.projectConfig?.blogPath || 'blog',
       baseUrl: window.projectConfig?.baseUrl || '/blog/',

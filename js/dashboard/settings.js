@@ -21,6 +21,12 @@
   let authorAvatarExplicitlyRemoved = false;
   let siteInfoAutoSaveTimer = null;
 
+  function normalizeSiteDescriptionValue(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed || /^(cedar studio|drop-in blog engine)$/i.test(trimmed)) return '';
+    return trimmed;
+  }
+
   function flushAutoSaveSiteInfo() {
     if (!window.projectConfig) window.projectConfig = {};
     const nameInputEl = document.getElementById('setting-site-title');
@@ -32,6 +38,15 @@
         if (!projectConfig.design.branding) projectConfig.design.branding = {};
         projectConfig.design.branding.siteTitle = nameVal;
       }
+    }
+
+    const descInputEl = document.getElementById('setting-site-description');
+    if (descInputEl) {
+      const descVal = normalizeSiteDescriptionValue(descInputEl.value);
+      projectConfig.description = descVal;
+      if (!projectConfig.design) projectConfig.design = {};
+      if (!projectConfig.design.branding) projectConfig.design.branding = {};
+      projectConfig.design.branding.description = descVal;
     }
 
     const domainInputEl = document.getElementById('setting-modal-domain');
@@ -760,6 +775,16 @@
     const siteTitleInput = document.getElementById('setting-site-title');
     if (siteTitleInput && document.activeElement !== siteTitleInput) {
       siteTitleInput.value = currentSiteName;
+    }
+
+    const siteDescInput = document.getElementById('setting-site-description');
+    if (siteDescInput && document.activeElement !== siteDescInput) {
+      const currentSiteDesc = normalizeSiteDescriptionValue(
+        (projectConfig.design && projectConfig.design.branding && projectConfig.design.branding.description)
+        || projectConfig.description
+        || ''
+      );
+      siteDescInput.value = currentSiteDesc;
     }
 
     if (nameInput) nameInput.value = currentSiteName;
@@ -1849,6 +1874,16 @@
           projectConfig.design.branding.siteTitle = projectConfig.name;
         }
 
+        // Site Description
+        const siteDescInputEl = document.getElementById('setting-site-description');
+        if (siteDescInputEl) {
+          const siteDescVal = normalizeSiteDescriptionValue(siteDescInputEl.value);
+          projectConfig.description = siteDescVal;
+          if (!projectConfig.design) projectConfig.design = {};
+          if (!projectConfig.design.branding) projectConfig.design.branding = {};
+          projectConfig.design.branding.description = siteDescVal;
+        }
+
         // Staged Brand Logo
         if (stagedBrandLogo) {
           if (stagedBrandLogo.action === 'remove') {
@@ -2296,6 +2331,18 @@
         scheduleAutoSaveSiteInfo(false);
       });
       inputSiteTitle.addEventListener('change', () => scheduleAutoSaveSiteInfo(true));
+    }
+    const inputSiteDescription = document.getElementById('setting-site-description');
+    if (inputSiteDescription) {
+      inputSiteDescription.addEventListener('input', () => {
+        const descVal = normalizeSiteDescriptionValue(inputSiteDescription.value);
+        projectConfig.description = descVal;
+        if (!projectConfig.design) projectConfig.design = {};
+        if (!projectConfig.design.branding) projectConfig.design.branding = {};
+        projectConfig.design.branding.description = descVal;
+        scheduleAutoSaveSiteInfo(false);
+      });
+      inputSiteDescription.addEventListener('change', () => scheduleAutoSaveSiteInfo(true));
     }
     const inputBlogPath = document.getElementById('setting-modal-blog-path');
     const inputTimezone = document.getElementById('setting-modal-timezone');

@@ -251,7 +251,7 @@
 
       subtitle: '',
 
-      description: 'Cedar Studio',
+      description: '',
 
       domain: '',
 
@@ -2151,6 +2151,9 @@
 
       }
 
+      const rawProjDesc = String((projectConfig.design && projectConfig.design.branding && projectConfig.design.branding.description) || projectConfig.description || '').trim();
+      projectConfig.description = /^(cedar studio|drop-in blog engine)$/i.test(rawProjDesc) ? '' : rawProjDesc;
+
 
 
       // 4. Default author is required and strictly decoupled from site name
@@ -2375,6 +2378,8 @@
 
         siteTitle: projectConfig.name || 'Cedar',
 
+        description: projectConfig.description || '',
+
         tagline: '',
 
         signage: `EST. ${projectConfig.createdYear} // GASLAMP CO.`,
@@ -2384,6 +2389,11 @@
         accentGlow: 'amber'
 
       }, projectConfig.design.branding || {});
+      if (/^(cedar studio|drop-in blog engine)$/i.test(String(projectConfig.design.branding.description || '').trim())) {
+        projectConfig.design.branding.description = projectConfig.description || '';
+      } else if (!projectConfig.design.branding.description && projectConfig.description) {
+        projectConfig.design.branding.description = projectConfig.description;
+      }
 
       const unwrapDataUrl = (val) => {
         if (typeof window.unwrapCorruptedDataUrl === 'function') return window.unwrapCorruptedDataUrl(val);

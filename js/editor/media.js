@@ -2355,6 +2355,193 @@
       }
     }
 
+    const NON_TEXT_WIDGET_SELECTOR = '.captioned-image-container, .custom-gallery-grid, .video-wrapper, .article-share-block, .article-rss-block, .page-recent-posts-block, .page-individual-post-block, .rss-feed-showcase-card, .canvas-divider, hr, [contenteditable="false"]';
+
+    function getTopProseBlock(node, root) {
+      if (!node || !root) return null;
+      let curr = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+      if (!curr || curr === root || !root.contains(curr)) return null;
+      while (curr && curr.parentNode !== root) {
+        curr = curr.parentNode;
+      }
+      return (curr && curr.parentNode === root) ? curr : null;
+    }
+
+    function isNonTextWidgetBlock(el) {
+      if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+      if (el.getAttribute && el.getAttribute('contenteditable') === 'false') return true;
+      return Boolean(el.matches && el.matches(NON_TEXT_WIDGET_SELECTOR));
+    }
+
+    function isDeletableEmptyShell(el, expectedParent) {
+      if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+      if (expectedParent && el.parentNode !== expectedParent) return false;
+      if (isNonTextWidgetBlock(el)) return false;
+      if (el.querySelector && el.querySelector('img, iframe, video, audio, hr, svg')) return false;
+      const cleanTxt = (el.textContent || '').replace(/[\u200B-\u200D\uFEFF\s\u00A0]/g, '');
+      return cleanTxt.length === 0;
+    }
+
+    function isBlockEmptyForPaste(el) {
+      if (typeof window.isTrulyEmptyBlock === 'function') return window.isTrulyEmptyBlock(el);
+      if (!el || (el.tagName !== 'P' && el.tagName !== 'DIV')) return false;
+      if (el.querySelector('img, iframe, video, audio, hr')) return false;
+      return (el.textContent || '').replace(/[\u200B-\u200D\uFEFF\s\u00A0]/g, '').length === 0;
+    }
+
+    function prepareSelectionDeletionInProse(root) {
+      const curSel = window.getSelection ? window.getSelection() : null;
+      if (!curSel || !curSel.rangeCount) return null;
+      const curRange = curSel.getRangeAt(0);
+      if (!root.contains(curRange.commonAncestorContainer)) return null;
+
+      let origStartBlock = getTopProseBlock(curRange.startContainer, root);
+      if (!origStartBlock && curRange.startContainer === root) {
+        const candStart = root.childNodes[curRange.startOffset];
+        if (candStart && candStart.nodeType === Node.ELEMENT_NODE) origStartBlock = candStart;
+      }
+      let origEndBlock = getTopProseBlock(curRange.endContainer, root);
+      if (!origEndBlock && curRange.endContainer === root && curRange.endOffset > 0) {
+        const candEnd = root.childNodes[curRange.endOffset - 1];
+        if (candEnd && candEnd.nodeType === Node.ELEMENT_NODE) origEndBlock = candEnd;
+      }
+
+      let origStartLi = null;
+      let origEndLi = null;
+      if (origStartBlock && origStartBlock === origEndBlock && (origStartBlock.tagName === 'UL' || origStartBlock.tagName === 'OL')) {
+        const findLi = (n) => {
+          let c = n && n.nodeType === Node.TEXT_NODE ? n.parentElement : n;
+          while (c && c.parentNode !== origStartBlock && c !== origStartBlock) c = c.parentNode;
+          return (c && c.parentNode === origStartBlock && c.tagName === 'LI') ? c : null;
+        };
+        origStartLi = findLi(curRange.startContainer);
+        origEndLi = findLi(curRange.endContainer);
+      }
+
+      if (!curRange.collapsed) {
+        const recentBlock = root.querySelector('.page-recent-posts-block');
+        if (recentBlock && recentBlock.parentNode === root) {
+          let overlapsRecent = false;
+          try {
+            if (typeof curRange.intersectsNode === 'function') {
+              overlapsRecent = curRange.intersectsNode(recentBlock);
+            } else {
+              const rEndVsRecentStart = curRange.comparePoint(recentBlock, 0);
+              overlapsRecent = (rEndVsRecentStart <= 0 && (curRange.endContainer === recentBlock || recentBlock.contains(curRange.endContainer)));
+            }
+          } catch (err) {
+            overlapsRecent = Boolean(recentBlock.contains(curRange.endContainer) || curRange.endContainer === recentBlock);
+          }
+          if (overlapsRecent) {
+            if (curRange.startContainer === recentBlock || recentBlock.contains(curRange.startContainer)) {
+              curRange.setStartBefore(recentBlock);
+              curRange.collapse(true);
+            } else {
+              curRange.setEndBefore(recentBlock);
+            }
+            origEndBlock = getTopProseBlock(curRange.endContainer, root);
+          }
+        }
+
+        if (!curRange.collapsed) {
+          if (origStartBlock && isNonTextWidgetBlock(origStartBlock) && !origStartBlock.classList.contains('page-recent-posts-block')) {
+            try { curRange.setStartBefore(origStartBlock); } catch (err) {}
+          }
+          if (origEndBlock && isNonTextWidgetBlock(origEndBlock) && !origEndBlock.classList.contains('page-recent-posts-block')) {
+            try { curRange.setEndAfter(origEndBlock); } catch (err) {}
+          }
+          curRange.deleteContents();
+          curRange.collapse(true);
+        }
+      }
+
+      const recentBlock = root.querySelector('.page-recent-posts-block');
+      let leftBlock = (origStartBlock && origStartBlock.parentNode === root) ? origStartBlock : null;
+      let rightBlock = (origEndBlock && origEndBlock !== origStartBlock && origEndBlock.parentNode === root) ? origEndBlock : null;
+
+      if (curRange.startContainer === root) {
+        let insertRef = root.childNodes[curRange.startOffset] || null;
+        if (leftBlock && isDeletableEmptyShell(leftBlock, root)) {
+          if (insertRef === leftBlock) insertRef = leftBlock.nextSibling;
+          leftBlock.remove();
+          leftBlock = null;
+        }
+        if (rightBlock && isDeletableEmptyShell(rightBlock, root)) {
+          if (insertRef === rightBlock) insertRef = rightBlock.nextSibling;
+          rightBlock.remove();
+          rightBlock = null;
+        }
+        if (leftBlock && leftBlock.parentNode === root && insertRef === leftBlock) {
+          insertRef = leftBlock.nextSibling;
+        }
+        if (!insertRef && recentBlock && recentBlock.parentNode === root) {
+          insertRef = recentBlock;
+        }
+        return { mode: 'between-blocks', insertRef, leftBlock, rightBlock, curRange };
+      }
+
+      const topBlock = getTopProseBlock(curRange.startContainer, root);
+      if (rightBlock && rightBlock !== topBlock && isDeletableEmptyShell(rightBlock, root)) {
+        rightBlock.remove();
+        rightBlock = null;
+      }
+
+      if (topBlock && (topBlock.tagName === 'UL' || topBlock.tagName === 'OL') && curRange.startContainer === topBlock) {
+        let offset = curRange.startOffset;
+        let leftLi = (origStartLi && origStartLi.parentNode === topBlock) ? origStartLi : null;
+        let rightLi = (origEndLi && origEndLi !== origStartLi && origEndLi.parentNode === topBlock) ? origEndLi : null;
+        if (leftLi && isDeletableEmptyShell(leftLi, topBlock)) {
+          const idx = Array.prototype.indexOf.call(topBlock.childNodes, leftLi);
+          if (idx !== -1 && idx < offset) offset--;
+          leftLi.remove();
+          leftLi = null;
+        }
+        if (rightLi && isDeletableEmptyShell(rightLi, topBlock)) {
+          rightLi.remove();
+          rightLi = null;
+        }
+        offset = Math.max(0, Math.min(offset, topBlock.childNodes.length));
+        return { mode: 'in-list-between', listEl: topBlock, offset, leftLi, rightLi, curRange };
+      }
+
+      return { mode: 'in-block', topBlock, rightBlock, curRange };
+    }
+
+    function prepareImageReplacementBlock(root) {
+      const ctx = prepareSelectionDeletionInProse(root);
+      if (!ctx) return null;
+      const anchorP = document.createElement('p');
+      anchorP.innerHTML = '<br>';
+      if (ctx.mode === 'between-blocks') {
+        if (ctx.leftBlock && !isNonTextWidgetBlock(ctx.leftBlock) && ctx.leftBlock.parentNode === root) {
+          root.insertBefore(anchorP, ctx.leftBlock.nextSibling);
+        } else {
+          root.insertBefore(anchorP, ctx.insertRef);
+        }
+      } else if (ctx.mode === 'in-list-between') {
+        if (ctx.listEl && ctx.listEl.parentNode === root) {
+          if (ctx.listEl.children.length === 0) {
+            ctx.listEl.parentNode.replaceChild(anchorP, ctx.listEl);
+          } else {
+            root.insertBefore(anchorP, ctx.listEl.nextSibling);
+          }
+        } else {
+          root.appendChild(anchorP);
+        }
+      } else if (ctx.topBlock && ctx.topBlock.parentNode === root) {
+        if (isBlockEmptyForPaste(ctx.topBlock)) {
+          ctx.topBlock.parentNode.replaceChild(anchorP, ctx.topBlock);
+        } else {
+          root.insertBefore(anchorP, ctx.topBlock.nextSibling);
+        }
+      } else {
+        const recent = root.querySelector('.page-recent-posts-block');
+        if (recent && recent.parentNode === root) root.insertBefore(anchorP, recent);
+        else root.appendChild(anchorP);
+      }
+      return anchorP;
+    }
+
     // 1. Central paste event listener (Ctrl+V with screenshot/image/file)
     async function handlePasteEvent(e) {
       if ((e._cedarImageHandled || e._outpostImageHandled)) return;
@@ -2423,8 +2610,14 @@
         e.preventDefault();
         e.stopPropagation();
 
+        let imgTargetBlock = null;
+        const imgSel = window.getSelection ? window.getSelection() : null;
+        if (!getSelectedCanvasImageOrGalleryBlock(canvasProse) && imgSel && imgSel.rangeCount > 0 && !imgSel.isCollapsed && canvasProse.contains(imgSel.getRangeAt(0).commonAncestorContainer)) {
+          imgTargetBlock = prepareImageReplacementBlock(canvasProse);
+        }
+
         for (let i = 0; i < imageFiles.length; i++) {
-          await handleImageUploadAndInsert(imageFiles[i]);
+          await handleImageUploadAndInsert(imageFiles[i], i === 0 ? imgTargetBlock : null);
         }
         return;
       }
@@ -2481,6 +2674,12 @@
         e.preventDefault();
         e.stopPropagation();
 
+        let imgUrlTargetBlock = null;
+        const imgUrlSel = window.getSelection ? window.getSelection() : null;
+        if (!getSelectedCanvasImageOrGalleryBlock(canvasProse) && imgUrlSel && imgUrlSel.rangeCount > 0 && !imgUrlSel.isCollapsed && canvasProse.contains(imgUrlSel.getRangeAt(0).commonAncestorContainer)) {
+          imgUrlTargetBlock = prepareImageReplacementBlock(canvasProse);
+        }
+
         // If this is an existing internal editor image (has data-img-name or blog/images path), insert/merge directly without re-uploading
         if (detectedImgName || /^\/?blog\/images\//i.test(detectedOrigSrc || detectedUrl)) {
           const cleanFn = detectedImgName || String(detectedOrigSrc || detectedUrl).split('/').pop().split('?')[0] || 'image.jpg';
@@ -2490,7 +2689,7 @@
             relativePath: detectedOrigSrc || `/blog/images/${cleanFn}`,
             filename: cleanFn,
             alt: detectedAlt
-          });
+          }, imgUrlTargetBlock);
           return;
         }
 
@@ -2505,7 +2704,7 @@
               u8arr[n] = bstr.charCodeAt(n);
             }
             const blob = new Blob([u8arr], { type: mime });
-            await handleImageUploadAndInsert(blob);
+            await handleImageUploadAndInsert(blob, imgUrlTargetBlock);
             return;
           }
 
@@ -2513,7 +2712,7 @@
           if (resp.ok) {
             const blob = await resp.blob();
             if (blob && blob.type.startsWith('image/')) {
-              await handleImageUploadAndInsert(blob);
+              await handleImageUploadAndInsert(blob, imgUrlTargetBlock);
               return;
             }
           }
@@ -2527,7 +2726,7 @@
             relativePath: detectedOrigSrc || detectedUrl,
             filename: detectedImgName || candExtFn,
             alt: detectedAlt
-          });
+          }, imgUrlTargetBlock);
         }
         return;
       }
@@ -2568,13 +2767,26 @@
 
         if (inPre) {
           const rawPlainInPre = clipboardData.getData('text/plain') || '';
-          document.execCommand('insertText', false, rawPlainInPre);
+          if (!range.collapsed) {
+            range.deleteContents();
+          }
+          const preTxt = document.createTextNode(rawPlainInPre);
+          range.insertNode(preTxt);
+          try {
+            const nr = document.createRange();
+            nr.setStart(preTxt, preTxt.nodeValue.length);
+            nr.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(nr);
+            window._savedSelectionRange = nr.cloneRange();
+          } catch (err) {}
         } else {
-          // Ensure caret / selection steps outside any enclosing .cedar-custom-color span so pasted text gets Theme Default color
+          // Ensure caret steps outside any enclosing .cedar-custom-color span so pasted text gets Theme Default color
           let pasteAnchorZwsp = null;
-          if (range.collapsed) {
+          const stepOutOfCustomColorAtRange = (curRange) => {
+            if (!curRange || !curRange.collapsed) return;
+            let cur = curRange.startContainer.nodeType === Node.TEXT_NODE ? curRange.startContainer.parentElement : curRange.startContainer;
             let encColor = null;
-            let cur = startEl;
             while (cur && cur !== canvasProse && canvasProse.contains(cur)) {
               if (cur.nodeType === Node.ELEMENT_NODE && cur.tagName === 'SPAN' && cur.classList.contains('cedar-custom-color')) {
                 encColor = cur;
@@ -2587,13 +2799,10 @@
                 const parent = encColor.parentNode;
                 pasteAnchorZwsp = document.createTextNode('\u200B');
                 parent.replaceChild(pasteAnchorZwsp, encColor);
-                const nr = document.createRange();
-                nr.setStart(pasteAnchorZwsp, 1);
-                nr.collapse(true);
-                sel.removeAllRanges();
-                sel.addRange(nr);
+                curRange.setStart(pasteAnchorZwsp, 1);
+                curRange.collapse(true);
               } else {
-                const splitRes = window.splitInlineElementAtRange(encColor, range);
+                const splitRes = window.splitInlineElementAtRange(encColor, curRange);
                 pasteAnchorZwsp = document.createTextNode('\u200B');
                 if (splitRes && splitRes.beforeNode && splitRes.beforeNode.parentNode) {
                   splitRes.beforeNode.parentNode.insertBefore(pasteAnchorZwsp, splitRes.beforeNode.nextSibling);
@@ -2603,25 +2812,19 @@
                   splitRes.range.insertNode(pasteAnchorZwsp);
                 }
                 if (pasteAnchorZwsp.isConnected) {
-                  const nr = document.createRange();
-                  nr.setStart(pasteAnchorZwsp, 1);
-                  nr.collapse(true);
-                  sel.removeAllRanges();
-                  sel.addRange(nr);
+                  curRange.setStart(pasteAnchorZwsp, 1);
+                  curRange.collapse(true);
                 }
               }
+              try {
+                const curSel = window.getSelection();
+                if (curSel) {
+                  curSel.removeAllRanges();
+                  curSel.addRange(curRange);
+                }
+              } catch (err) {}
             }
-          } else {
-            // Non-collapsed selection: if endpoints sit inside .cedar-custom-color, clear custom color on selection first
-            const endEl = range.endContainer.nodeType === Node.TEXT_NODE ? range.endContainer.parentElement : range.endContainer;
-            const hasColorEndpoint = Boolean(
-              (startEl && startEl.closest && startEl.closest('span.cedar-custom-color')) ||
-              (endEl && endEl.closest && endEl.closest('span.cedar-custom-color'))
-            );
-            if (hasColorEndpoint && typeof window.applyFontColor === 'function') {
-              window.applyFontColor('default');
-            }
-          }
+          };
 
           const buildPlainParagraphsHtml = (rawPlainStr) => {
             if (!rawPlainStr) return '';
@@ -2912,92 +3115,279 @@
             return hasBlockElements ? outHtml.trim() : outHtml;
           };
 
+          const placeCaretAfterNode = (targetNode, activeBlockFallback) => {
+            const curSel = window.getSelection ? window.getSelection() : null;
+            if (!curSel || !targetNode || !targetNode.isConnected) return;
+            try {
+              const endR = document.createRange();
+              if (targetNode.nodeType === Node.TEXT_NODE) {
+                endR.setStart(targetNode, targetNode.nodeValue.length);
+              } else if (isNonTextWidgetBlock(targetNode)) {
+                if (targetNode.nextSibling) {
+                  endR.setStartBefore(targetNode.nextSibling);
+                } else {
+                  endR.setStartAfter(targetNode);
+                }
+              } else {
+                endR.setStartAfter(targetNode);
+              }
+              endR.collapse(true);
+              curSel.removeAllRanges();
+              curSel.addRange(endR);
+              window._savedSelectionRange = endR.cloneRange();
+              window._lastActiveBlock = getTopProseBlock(targetNode, canvasProse) || activeBlockFallback || null;
+            } catch (err) {}
+          };
+
           const insertMultiBlockHtmlIntoProse = (blockHtml) => {
             const temp = document.createElement('div');
             temp.innerHTML = blockHtml;
+
+            // Wrap any stray top-level text/inline nodes in <p> so nothing is dropped
+            const blockSet = new Set(['P', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'BLOCKQUOTE', 'PRE', 'HR', 'FIGURE', 'TABLE']);
+            let child = temp.firstChild;
+            while (child) {
+              const next = child.nextSibling;
+              const isStrayText = (child.nodeType === Node.TEXT_NODE && (child.nodeValue || '').trim().length > 0);
+              const isStrayInline = (child.nodeType === Node.ELEMENT_NODE && !blockSet.has(child.tagName) && !isNonTextWidgetBlock(child));
+              if (isStrayText || isStrayInline) {
+                const wrapP = document.createElement('p');
+                temp.insertBefore(wrapP, child);
+                let walk = child;
+                while (walk) {
+                  const wNext = walk.nextSibling;
+                  if (walk.nodeType === Node.ELEMENT_NODE && (blockSet.has(walk.tagName) || isNonTextWidgetBlock(walk))) break;
+                  wrapP.appendChild(walk);
+                  walk = wNext;
+                }
+                child = walk;
+                continue;
+              }
+              child = next;
+            }
+
             const nodes = Array.from(temp.children);
             if (nodes.length === 0) return false;
 
-            const curSel = window.getSelection();
-            if (!curSel || !curSel.rangeCount) {
+            const lastInserted = nodes[nodes.length - 1];
+            const ctx = prepareSelectionDeletionInProse(canvasProse);
+
+            if (!ctx) {
               const recent = canvasProse.querySelector('.page-recent-posts-block');
               nodes.forEach(n => {
                 if (recent && recent.parentNode === canvasProse) canvasProse.insertBefore(n, recent);
                 else canvasProse.appendChild(n);
               });
-              return true;
-            }
+            } else if (ctx.mode === 'between-blocks') {
+              nodes.forEach(n => canvasProse.insertBefore(n, ctx.insertRef));
+            } else if (ctx.mode === 'in-list-between') {
+              const listEl = ctx.listEl;
+              const afterListRef = listEl.nextSibling;
+              const trailingItems = Array.from(listEl.childNodes).slice(ctx.offset);
+              const validTrailing = trailingItems.filter(it => !isDeletableEmptyShell(it, listEl) && (it.nodeType !== Node.TEXT_NODE || (it.nodeValue || '').trim().length > 0));
+              trailingItems.forEach(it => it.remove());
 
-            let curRange = curSel.getRangeAt(0);
-            if (!curRange.collapsed) {
-              curRange.deleteContents();
-            }
-
-            let topBlock = curRange.startContainer;
-            if (topBlock && topBlock.nodeType === Node.TEXT_NODE) topBlock = topBlock.parentElement;
-            while (topBlock && topBlock.parentNode !== canvasProse && topBlock !== canvasProse && topBlock !== document.body) {
-              topBlock = topBlock.parentNode;
-            }
-
-            const isBlockEmptyFn = (el) => {
-              if (typeof window.isTrulyEmptyBlock === 'function') return window.isTrulyEmptyBlock(el);
-              if (!el || (el.tagName !== 'P' && el.tagName !== 'DIV')) return false;
-              if (el.querySelector('img, iframe, video, hr')) return false;
-              return (el.textContent || '').replace(/[\u200B-\u200D\uFEFF\s\u00A0]/g, '').length === 0;
-            };
-
-            let lastInserted = nodes[nodes.length - 1];
-
-            if (!topBlock || topBlock === canvasProse || topBlock.parentNode !== canvasProse) {
-              const recent = canvasProse.querySelector('.page-recent-posts-block');
-              nodes.forEach(n => {
-                if (recent && recent.parentNode === canvasProse) canvasProse.insertBefore(n, recent);
-                else canvasProse.appendChild(n);
-              });
-            } else if (isBlockEmptyFn(topBlock)) {
-              nodes.forEach(n => canvasProse.insertBefore(n, topBlock));
-              topBlock.remove();
+              let insertTargetRef = afterListRef;
+              if (listEl.children.length === 0) {
+                insertTargetRef = listEl;
+              }
+              nodes.forEach(n => canvasProse.insertBefore(n, afterListRef));
+              if (validTrailing.length > 0) {
+                const tailList = document.createElement(listEl.tagName.toLowerCase());
+                validTrailing.forEach(it => tailList.appendChild(it));
+                canvasProse.insertBefore(tailList, afterListRef);
+              }
+              if (insertTargetRef === listEl && listEl.children.length === 0) {
+                listEl.remove();
+              }
             } else {
-              const preRange = document.createRange();
-              preRange.selectNodeContents(topBlock);
-              preRange.setEnd(curRange.startContainer, curRange.startOffset);
-              const preText = (preRange.toString() || '').replace(/[\u200B-\u200D\uFEFF]/g, '');
-
-              const postRange = document.createRange();
-              postRange.selectNodeContents(topBlock);
-              postRange.setStart(curRange.endContainer, curRange.endOffset);
-              const postText = (postRange.toString() || '').replace(/[\u200B-\u200D\uFEFF]/g, '');
-
-              if (preText.length === 0) {
+              const topBlock = ctx.topBlock;
+              const curRange = ctx.curRange;
+              if (!topBlock || topBlock === canvasProse || topBlock.parentNode !== canvasProse) {
+                const recent = canvasProse.querySelector('.page-recent-posts-block');
+                nodes.forEach(n => {
+                  if (recent && recent.parentNode === canvasProse) canvasProse.insertBefore(n, recent);
+                  else canvasProse.appendChild(n);
+                });
+              } else if (isNonTextWidgetBlock(topBlock)) {
+                const ref = topBlock.classList.contains('page-recent-posts-block') ? topBlock : topBlock.nextSibling;
+                nodes.forEach(n => canvasProse.insertBefore(n, ref));
+              } else if (isBlockEmptyForPaste(topBlock)) {
                 nodes.forEach(n => canvasProse.insertBefore(n, topBlock));
-              } else if (postText.length === 0) {
-                let ref = topBlock.nextSibling;
-                nodes.forEach(n => canvasProse.insertBefore(n, ref));
+                topBlock.remove();
               } else {
-                const postFrag = postRange.extractContents();
-                pruneEmptyInlineNodes(postFrag);
-                let ref = topBlock.nextSibling;
-                nodes.forEach(n => canvasProse.insertBefore(n, ref));
-                const cleanPost = (postFrag.textContent || '').replace(/[\u200B-\u200D\uFEFF\s\u00A0]/g, '');
-                if (cleanPost.length > 0 || (postFrag.querySelector && postFrag.querySelector('img, hr'))) {
-                  const tailP = document.createElement('p');
-                  tailP.appendChild(postFrag);
-                  canvasProse.insertBefore(tailP, ref);
+                let preText = '';
+                let postText = '';
+                let postRange = null;
+                try {
+                  const preRange = document.createRange();
+                  preRange.selectNodeContents(topBlock);
+                  preRange.setEnd(curRange.startContainer, curRange.startOffset);
+                  preText = (preRange.toString() || '').replace(/[\u200B-\u200D\uFEFF]/g, '');
+
+                  postRange = document.createRange();
+                  postRange.selectNodeContents(topBlock);
+                  postRange.setStart(curRange.endContainer, curRange.endOffset);
+                  postText = (postRange.toString() || '').replace(/[\u200B-\u200D\uFEFF]/g, '');
+                } catch (err) {
+                  preText = (topBlock.textContent || '').trim();
+                  postText = '';
+                }
+
+                if (preText.length === 0) {
+                  nodes.forEach(n => canvasProse.insertBefore(n, topBlock));
+                } else if (postText.length === 0 || !postRange) {
+                  const ref = topBlock.nextSibling;
+                  nodes.forEach(n => canvasProse.insertBefore(n, ref));
+                } else {
+                  const postFrag = postRange.extractContents();
+                  pruneEmptyInlineNodes(postFrag);
+                  const ref = topBlock.nextSibling;
+                  nodes.forEach(n => canvasProse.insertBefore(n, ref));
+                  const cleanPost = (postFrag.textContent || '').replace(/[\u200B-\u200D\uFEFF\s\u00A0]/g, '');
+                  if (cleanPost.length > 0 || (postFrag.querySelector && postFrag.querySelector('img, hr'))) {
+                    const tailTag = (topBlock.tagName === 'H1' || topBlock.tagName === 'H2' || topBlock.tagName === 'H3' || topBlock.tagName === 'BLOCKQUOTE') ? topBlock.tagName.toLowerCase() : 'p';
+                    const tailP = document.createElement(tailTag);
+                    tailP.appendChild(postFrag);
+                    canvasProse.insertBefore(tailP, ref);
+                  }
                 }
               }
             }
 
             if (lastInserted && lastInserted.isConnected) {
-              try {
-                const endR = document.createRange();
-                endR.selectNodeContents(lastInserted);
-                endR.collapse(false);
-                curSel.removeAllRanges();
-                curSel.addRange(endR);
-                window._savedSelectionRange = endR.cloneRange();
-                window._lastActiveBlock = lastInserted;
-              } catch (err) {}
+              const curSel = window.getSelection ? window.getSelection() : null;
+              if (curSel) {
+                try {
+                  if (isNonTextWidgetBlock(lastInserted)) {
+                    placeCaretAfterNode(lastInserted, lastInserted);
+                  } else {
+                    const endR = document.createRange();
+                    endR.selectNodeContents(lastInserted);
+                    endR.collapse(false);
+                    curSel.removeAllRanges();
+                    curSel.addRange(endR);
+                    window._savedSelectionRange = endR.cloneRange();
+                    window._lastActiveBlock = lastInserted;
+                  }
+                } catch (err) {}
+              }
             }
+            return true;
+          };
+
+          const insertInlineContentIntoProse = (inlineHtml, rawPlainStr) => {
+            const frag = document.createDocumentFragment();
+            if (inlineHtml && inlineHtml.length > 0) {
+              const temp = document.createElement('div');
+              temp.innerHTML = inlineHtml;
+              while (temp.firstChild) {
+                frag.appendChild(temp.firstChild);
+              }
+            } else if (rawPlainStr) {
+              frag.appendChild(document.createTextNode(rawPlainStr));
+            }
+            if (!frag.hasChildNodes()) return false;
+
+            const lastNode = frag.lastChild;
+            const ctx = prepareSelectionDeletionInProse(canvasProse);
+
+            if (!ctx) {
+              const p = document.createElement('p');
+              p.appendChild(frag);
+              const recent = canvasProse.querySelector('.page-recent-posts-block');
+              if (recent && recent.parentNode === canvasProse) canvasProse.insertBefore(p, recent);
+              else canvasProse.appendChild(p);
+              placeCaretAfterNode(lastNode, p);
+              return true;
+            }
+
+            if (ctx.mode === 'between-blocks') {
+              if (ctx.leftBlock && !isNonTextWidgetBlock(ctx.leftBlock) && ctx.leftBlock.parentNode === canvasProse) {
+                if (isBlockEmptyForPaste(ctx.leftBlock)) {
+                  ctx.leftBlock.innerHTML = '';
+                }
+                ctx.leftBlock.appendChild(frag);
+                if (ctx.rightBlock && !isNonTextWidgetBlock(ctx.rightBlock) && ctx.rightBlock.parentNode === canvasProse &&
+                    ctx.rightBlock.tagName !== 'UL' && ctx.rightBlock.tagName !== 'OL' && ctx.rightBlock.tagName !== 'PRE') {
+                  while (ctx.rightBlock.firstChild) {
+                    ctx.leftBlock.appendChild(ctx.rightBlock.firstChild);
+                  }
+                  ctx.rightBlock.remove();
+                }
+                placeCaretAfterNode(lastNode, ctx.leftBlock);
+              } else if (ctx.rightBlock && !isNonTextWidgetBlock(ctx.rightBlock) && ctx.rightBlock.parentNode === canvasProse) {
+                if (isBlockEmptyForPaste(ctx.rightBlock)) {
+                  ctx.rightBlock.innerHTML = '';
+                }
+                ctx.rightBlock.insertBefore(frag, ctx.rightBlock.firstChild);
+                placeCaretAfterNode(lastNode, ctx.rightBlock);
+              } else {
+                const newP = document.createElement('p');
+                newP.appendChild(frag);
+                canvasProse.insertBefore(newP, ctx.insertRef);
+                placeCaretAfterNode(lastNode, newP);
+              }
+              return true;
+            }
+
+            if (ctx.mode === 'in-list-between') {
+              if (ctx.leftLi && ctx.leftLi.parentNode === ctx.listEl) {
+                ctx.leftLi.appendChild(frag);
+                if (ctx.rightLi && ctx.rightLi.parentNode === ctx.listEl) {
+                  while (ctx.rightLi.firstChild) {
+                    ctx.leftLi.appendChild(ctx.rightLi.firstChild);
+                  }
+                  ctx.rightLi.remove();
+                }
+                placeCaretAfterNode(lastNode, ctx.listEl);
+              } else if (ctx.rightLi && ctx.rightLi.parentNode === ctx.listEl) {
+                ctx.rightLi.insertBefore(frag, ctx.rightLi.firstChild);
+                placeCaretAfterNode(lastNode, ctx.listEl);
+              } else {
+                const newLi = document.createElement('li');
+                newLi.appendChild(frag);
+                const refLi = ctx.listEl.childNodes[ctx.offset] || null;
+                ctx.listEl.insertBefore(newLi, refLi);
+                placeCaretAfterNode(lastNode, ctx.listEl);
+              }
+              return true;
+            }
+
+            // ctx.mode === 'in-block'
+            const topBlock = ctx.topBlock;
+            if (!topBlock || isNonTextWidgetBlock(topBlock)) {
+              const newP = document.createElement('p');
+              newP.appendChild(frag);
+              const ref = (topBlock && topBlock.parentNode === canvasProse)
+                ? (topBlock.classList.contains('page-recent-posts-block') ? topBlock : topBlock.nextSibling)
+                : (canvasProse.querySelector('.page-recent-posts-block') || null);
+              canvasProse.insertBefore(newP, ref);
+              placeCaretAfterNode(lastNode, newP);
+              return true;
+            }
+
+            stepOutOfCustomColorAtRange(ctx.curRange);
+            if (isBlockEmptyForPaste(topBlock)) {
+              const preservedZwsp = (pasteAnchorZwsp && topBlock.contains(pasteAnchorZwsp)) ? pasteAnchorZwsp : null;
+              if (!preservedZwsp) {
+                topBlock.innerHTML = '';
+                ctx.curRange.selectNodeContents(topBlock);
+                ctx.curRange.collapse(true);
+              }
+            }
+            ctx.curRange.insertNode(frag);
+
+            if (ctx.rightBlock && ctx.rightBlock !== topBlock && ctx.rightBlock.parentNode === canvasProse &&
+                !isNonTextWidgetBlock(ctx.rightBlock) &&
+                ctx.rightBlock.tagName !== 'UL' && ctx.rightBlock.tagName !== 'OL' && ctx.rightBlock.tagName !== 'PRE') {
+              while (ctx.rightBlock.firstChild) {
+                topBlock.appendChild(ctx.rightBlock.firstChild);
+              }
+              ctx.rightBlock.remove();
+            }
+
+            placeCaretAfterNode(lastNode, topBlock);
             return true;
           };
 
@@ -3006,15 +3396,11 @@
           if (htmlText && htmlText.trim()) {
             const cleanHtml = sanitizePastedHtmlForCanvas(htmlText, rawPlain);
             if (cleanHtml) {
-              const isMultiBlockHtml = /^<(p|h[1-6]|ul|ol|blockquote|pre|hr|figure|div)\b/i.test(cleanHtml.trim());
-              if (isMultiBlockHtml) {
+              const hasBlockTags = /<(p|h[1-6]|ul|ol|blockquote|pre|hr|figure|div)\b/i.test(cleanHtml.trim());
+              if (hasBlockTags) {
                 inserted = insertMultiBlockHtmlIntoProse(cleanHtml);
               } else {
-                try {
-                  inserted = document.execCommand('insertHTML', false, cleanHtml);
-                } catch (err) {
-                  inserted = false;
-                }
+                inserted = insertInlineContentIntoProse(cleanHtml, rawPlain);
               }
             }
           }
@@ -3024,7 +3410,7 @@
             if (multiLinePlainHtml) {
               inserted = insertMultiBlockHtmlIntoProse(multiLinePlainHtml);
             } else {
-              document.execCommand('insertText', false, rawPlain);
+              inserted = insertInlineContentIntoProse('', rawPlain);
             }
           }
 

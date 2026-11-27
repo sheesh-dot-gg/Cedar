@@ -87,11 +87,11 @@
         }
       });
 
-      // 6. Settings View
+      // 6. Site Info View
       api.views.register({
         id: 'settings',
-        title: 'Settings',
-        sidebarTitle: 'Settings',
+        title: 'Site Info',
+        sidebarTitle: 'Site Info',
         order: 60,
         paneId: 'pane-settings',
         render() {

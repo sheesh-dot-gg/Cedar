@@ -2673,14 +2673,11 @@
     }
 
     let sidebarBtn = document.getElementById('sheesh-sidebar-btn');
-    const cedarSettingsBtn = document.getElementById('btn-topbar-settings');
     const cedarPreviewBtn = document.getElementById('btn-topbar-preview');
     const cedarHeaderActions = document.querySelector('.dash-topbar .dash-header-actions, .dash-header-actions');
     const placeCedarPill = (btn) => {
       if (!cedarHeaderActions) return;
-      if (cedarSettingsBtn && cedarSettingsBtn.parentElement === cedarHeaderActions) {
-        cedarSettingsBtn.insertAdjacentElement('afterend', btn);
-      } else if (cedarPreviewBtn && cedarPreviewBtn.parentElement === cedarHeaderActions) {
+      if (cedarPreviewBtn && cedarPreviewBtn.parentElement === cedarHeaderActions) {
         cedarPreviewBtn.insertAdjacentElement('afterend', btn);
       } else {
         cedarHeaderActions.appendChild(btn);

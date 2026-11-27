@@ -930,14 +930,7 @@
       const tab = tabBtn.dataset.dashTab;
       if (tab) {
         if (e.preventDefault) e.preventDefault();
-        if (tab === 'settings') {
-          if (window._suppressSettingsReopen) return;
-          const paneSettings = document.getElementById('pane-settings');
-          if (paneSettings && paneSettings.style.display !== 'none') {
-            exitSettingsView();
-            return;
-          }
-        }
+        if (tab === 'settings' && window._suppressSettingsReopen) return;
         navigateTo(tab);
         return;
       }
@@ -1007,29 +1000,7 @@
       return;
     }
 
-    // 5. Topbar Settings button
-    const topSettingsBtn = e.target.closest('#btn-topbar-settings');
-    if (topSettingsBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      if (!window._suppressSettingsReopen) {
-        const paneSettings = document.getElementById('pane-settings');
-        const isSettingsOpen = window.currentDashboardTab === 'settings' ||
-          document.body.classList.contains('settings-view-active') ||
-          (paneSettings && paneSettings.style.display !== 'none');
-        if (isSettingsOpen) {
-          exitSettingsView();
-        } else {
-          if (typeof window.closeMobileSidebar === 'function') {
-            window.closeMobileSidebar();
-          }
-          navigateTo('settings');
-        }
-      }
-      return;
-    }
-
-    // 6. Return to Dashboard Button in Editor Topbar
+    // 5. Return to Dashboard Button in Editor Topbar
     const btnBackToDash = e.target.closest('#btn-back-to-dashboard');
     if (btnBackToDash) {
       e.preventDefault();
@@ -1195,7 +1166,7 @@
     }
 
     document.body.classList.remove('designer-studio-active');
-    document.body.classList.toggle('settings-view-active', tabName === 'settings');
+    document.body.classList.remove('settings-view-active');
     if (tabName !== 'settings') {
       const paneSettings = document.getElementById('pane-settings');
       if (paneSettings) {
@@ -1257,16 +1228,6 @@
         btn.classList.remove('parent-active');
       }
     });
-    const topbarSettingsBtn = document.getElementById('btn-topbar-settings');
-    if (topbarSettingsBtn) {
-      topbarSettingsBtn.classList.toggle('active', tabName === 'settings');
-    }
-    if (tabName === 'settings') {
-      document.documentElement.style.setProperty('--active-sidebar-width', '0px');
-    } else if (typeof window.updateSidebarToggleState === 'function') {
-      const dashSidebar = document.getElementById('dash-sidebar');
-      window.updateSidebarToggleState(Boolean(dashSidebar && dashSidebar.classList.contains('collapsed')));
-    }
     document.querySelectorAll('.dash-pane').forEach(pane => {
       pane.style.display = 'none';
       pane.classList.remove('active');

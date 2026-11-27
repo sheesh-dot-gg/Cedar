@@ -1574,7 +1574,7 @@
 
         publish: 'Publish',
 
-        settings: 'Settings',
+        settings: 'Site Info',
 
         help: 'Help',
 

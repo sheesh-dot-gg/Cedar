@@ -237,7 +237,7 @@
               const wrap = doc.createElement('div');
               wrap.className = 'image-media-wrapper';
               const clonedImg = img.cloneNode(true);
-              clonedImg.setAttribute('draggable', 'false');
+              clonedImg.removeAttribute('draggable');
               wrap.appendChild(clonedImg);
               fig.appendChild(wrap);
               figContainer.appendChild(fig);

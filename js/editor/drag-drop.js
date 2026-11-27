@@ -273,6 +273,7 @@
           if (e.dataTransfer) {
             e.dataTransfer.effectAllowed = 'move';
             try {
+              e.dataTransfer.clearData();
               e.dataTransfer.setData('text/plain', 'cedar-gallery-item');
               try { e.dataTransfer.setData('application/x-cedar-gallery-item', 'true'); } catch (err) {}
               e.dataTransfer.setData('text/uri-list', '');

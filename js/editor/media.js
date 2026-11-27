@@ -48,7 +48,7 @@
     return `<div class="captioned-image-container${hasCaption ? ' has-caption' : ''}" data-size="${size}"${scaleAttr}${pixAttr} contenteditable="false" draggable="true" tabindex="0">
       <figure${figStyle}>
         <div class="image-media-wrapper"${wrapStyle}>
-          <img src="${escapeHtml(imgSrc)}" data-original-src="${escapeHtml(originalSrc)}" data-img-name="${escapeHtml(imgName)}" alt="${escapeHtml(altText)}" ${imgStyle} loading="lazy" draggable="false">
+          <img src="${escapeHtml(imgSrc)}" data-original-src="${escapeHtml(originalSrc)}" data-img-name="${escapeHtml(imgName)}" alt="${escapeHtml(altText)}" ${imgStyle} loading="lazy">
           <div class="figure-hover-actions">
             <button type="button" class="figure-action-btn btn-scale-img-down" title="Decrease Image Scale (-)">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"></line></svg>
@@ -109,7 +109,7 @@
         </div>`;
       }
       return `<div class="custom-gallery-item" data-index="${idx}" ${isEditor ? 'draggable="true"' : ''}>
-        <img src="${escapeHtml(img.src)}" data-original-src="${escapeHtml(img.originalSrc || img.src)}" ${img.imgName ? `data-img-name="${escapeHtml(img.imgName)}"` : ''} alt="${escapeHtml(img.alt || 'Gallery image')}" loading="lazy" draggable="false">
+        <img src="${escapeHtml(img.src)}" data-original-src="${escapeHtml(img.originalSrc || img.src)}" ${img.imgName ? `data-img-name="${escapeHtml(img.imgName)}"` : ''} alt="${escapeHtml(img.alt || 'Gallery image')}" loading="lazy">
         ${renderControls(idx)}
       </div>`;
     };
@@ -131,7 +131,7 @@
       } else {
         itemsHtml += `<div class="custom-gallery-item gallery-item-split" data-index="3" ${isEditor ? 'draggable="true"' : ''}>
           <div class="gallery-split-half gallery-split-img-box">
-            <img src="${escapeHtml(img4.src)}" data-original-src="${escapeHtml(img4.originalSrc || img4.src)}" ${img4.imgName ? `data-img-name="${escapeHtml(img4.imgName)}"` : ''} alt="${escapeHtml(img4.alt || 'Gallery image')}" loading="lazy" draggable="false">
+            <img src="${escapeHtml(img4.src)}" data-original-src="${escapeHtml(img4.originalSrc || img4.src)}" ${img4.imgName ? `data-img-name="${escapeHtml(img4.imgName)}"` : ''} alt="${escapeHtml(img4.alt || 'Gallery image')}" loading="lazy">
             ${renderControls(3)}
           </div>
           <div class="gallery-split-half gallery-split-badge" data-action="view-more" title="${moreCount} more ${moreCount === 1 ? 'image' : 'images'} in collection">
@@ -1289,8 +1289,8 @@
       }
       if (wrapper) {
         const imgEl = wrapper.querySelector('img');
-        if (imgEl && imgEl.getAttribute('draggable') !== 'false') {
-          imgEl.setAttribute('draggable', 'false');
+        if (imgEl && imgEl.getAttribute('draggable') === 'false') {
+          imgEl.removeAttribute('draggable');
         }
 
         // Strip out any obsolete pill bars, side '+' buttons, extra buttons or duplicates
@@ -1383,8 +1383,8 @@
       const items = Array.from(gal.querySelectorAll('.custom-gallery-item:not(.gallery-slot-placeholder)'));
       items.forEach((item, idx) => {
         const gImg = item.querySelector('img');
-        if (gImg && gImg.getAttribute('draggable') !== 'false') {
-          gImg.setAttribute('draggable', 'false');
+        if (gImg && gImg.getAttribute('draggable') === 'false') {
+          gImg.removeAttribute('draggable');
         }
         if (item.getAttribute('draggable') !== 'true') {
           item.setAttribute('draggable', 'true');

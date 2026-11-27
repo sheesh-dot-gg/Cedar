@@ -1414,12 +1414,11 @@
   cursor: grabbing;
 }
 
-/* Allow dragging image blocks and gallery items from anywhere on the image without <img draggable="false"> blocking Blink's DraggableNode walk */
+/* Keep native pointer events and dragstart on editor images so browser image context menus (Copy/Save Image) and block dragging both work natively */
 .canvas-prose .captioned-image-container img,
 .canvas-prose .custom-gallery-item img {
-  pointer-events: none;
-  -webkit-user-drag: none;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .captioned-image-container[data-pixelated="true"] img,

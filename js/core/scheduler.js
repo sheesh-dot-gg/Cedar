@@ -14,6 +14,32 @@
   let previousInputDate = null;
   let checkInterval = null;
 
+  function toLocalIsoDay(ts) {
+    if (!ts) return '';
+    try {
+      if (typeof window.getLocalIsoDate === 'function') {
+        return window.getLocalIsoDate(ts);
+      }
+      const d = (ts instanceof Date) ? ts : new Date(ts);
+      if (isNaN(d.getTime())) return '';
+      return d.toLocaleDateString('en-CA');
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function isExactLocalNoon(ts, isoDate) {
+    const num = Number(ts);
+    if (!Number.isFinite(num) || num <= 0) return false;
+    const m = String(isoDate || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (m) {
+      const noonTs = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0, 0).getTime();
+      if (num === noonTs) return true;
+    }
+    const d = new Date(num);
+    return d.getHours() === 12 && d.getMinutes() === 0 && d.getSeconds() === 0 && d.getMilliseconds() === 0;
+  }
+
   /**
    * Helper: Formats 24h time 'HH:MM' into friendly 12h time 'H:MM AM/PM'
    */
@@ -262,21 +288,50 @@
     const post = draftsList.find(d => d.id === postId);
     if (!post) return;
 
+    const wasPublished = post.status === 'published';
+    const nowTs = Date.now();
     const todayIso = typeof window.getLocalIsoDate === 'function' ? window.getLocalIsoDate() : new Date().toLocaleDateString('en-CA');
     post.status = 'published';
     post.everPublished = true;
     post.publishedSlug = post.slug;
     post.slugCommitted = true;
-    const pubDate = (post.date && post.date <= todayIso) ? post.date : todayIso;
-    post.publishedDate = pubDate;
-    if (pubDate < todayIso) {
-      const parts = pubDate.split('-').map(Number);
-      post.publishedAt = (parts.length === 3) ? new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime() : Date.now();
-      post.editedDate = todayIso;
-      post.editedAt = Date.now();
+    post.updatedAt = nowTs;
+
+    if (!wasPublished) {
+      const isExplicitBackdate = Boolean(post.publishDateUserSet === true && post.date && post.date < todayIso);
+      if (isExplicitBackdate) {
+        post.publishedDate = post.date;
+        const parts = post.date.split('-').map(Number);
+        post.publishedAt = (parts.length === 3) ? new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime() : nowTs;
+        post.editedDate = todayIso;
+        post.editedAt = nowTs;
+      } else {
+        post.date = todayIso;
+        post.publishedDate = todayIso;
+        post.publishedAt = nowTs;
+      }
+      delete post.rssPubDate;
     } else {
-      post.publishedAt = Date.now();
+      const pubDate = (post.publishedDate && post.publishedDate <= todayIso) ? post.publishedDate : ((post.date && post.date <= todayIso) ? post.date : todayIso);
+      post.date = pubDate;
+      post.publishedDate = pubDate;
+      const existingPubAt = Number(post.publishedAt) || 0;
+      const existingDay = existingPubAt ? toLocalIsoDay(existingPubAt) : '';
+      const movedDay = Boolean(pubDate && existingDay && existingDay !== pubDate);
+      if (pubDate < todayIso) {
+        if (!existingPubAt || movedDay) {
+          const parts = pubDate.split('-').map(Number);
+          post.publishedAt = (parts.length === 3) ? new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime() : nowTs;
+          delete post.rssPubDate;
+        }
+      } else if (!existingPubAt || movedDay || isExactLocalNoon(existingPubAt, pubDate)) {
+        post.publishedAt = nowTs;
+        delete post.rssPubDate;
+      }
+      post.editedDate = todayIso;
+      post.editedAt = nowTs;
     }
+
     post.scheduled = false;
     delete post.scheduledAt;
     delete post.scheduledTime;
@@ -287,24 +342,33 @@
       window.currentDraft.everPublished = true;
       window.currentDraft.publishedSlug = post.publishedSlug;
       window.currentDraft.slugCommitted = true;
+      window.currentDraft.date = post.date;
       window.currentDraft.publishedDate = post.publishedDate;
       window.currentDraft.publishedAt = post.publishedAt;
+      window.currentDraft.updatedAt = post.updatedAt;
       window.currentDraft.editedDate = post.editedDate;
       window.currentDraft.editedAt = post.editedAt;
       window.currentDraft.scheduled = false;
+      if (!('rssPubDate' in post)) delete window.currentDraft.rssPubDate;
       delete window.currentDraft.scheduledAt;
       delete window.currentDraft.scheduledTime;
       delete window.currentDraft.scheduledDate;
+      syncDateInputs(post.date);
     }
 
     if (typeof window.saveDraftsToStorage === 'function') window.saveDraftsToStorage();
-    if (typeof window.logActivity === 'function') {
+    if (post.type !== 'page' && typeof window.logActivity === 'function') {
       window.logActivity('post', {
         id: post.id,
         title: post.title || 'Untitled Post',
+        status: 'published',
         action: 'published',
         slug: post.slug || '',
-        featuredImage: post.featuredImage || post.coverImage || ''
+        featuredImage: post.featuredImage || post.coverImage || '',
+        publishedDate: post.publishedDate,
+        publishedAt: post.publishedAt,
+        updatedAt: post.updatedAt,
+        publishDateUserSet: Boolean(post.publishDateUserSet)
       }, post.publishedAt);
     }
 
@@ -326,18 +390,37 @@
   function checkScheduledPosts() {
     const draftsList = (typeof window.drafts !== 'undefined' && Array.isArray(window.drafts)) ? window.drafts : [];
     const now = Date.now();
+    const todayIso = typeof window.getLocalIsoDate === 'function' ? window.getLocalIsoDate() : new Date().toLocaleDateString('en-CA');
     let anyPublished = false;
 
     draftsList.forEach(post => {
       if ((post.type === 'post' || !post.type) && (post.status === 'scheduled' || post.scheduled === true)) {
         if (post.scheduledAt && now >= post.scheduledAt) {
           // Time has arrived! Switch to 'published'
+          const wasPublished = post.status === 'published';
           post.status = 'published';
           post.everPublished = true;
           post.publishedSlug = post.slug;
           post.slugCommitted = true;
-          post.publishedDate = post.scheduledDate || (typeof window.getLocalIsoDate === 'function' ? window.getLocalIsoDate() : new Date().toLocaleDateString('en-CA'));
-          post.publishedAt = now;
+          post.updatedAt = now;
+
+          if (!wasPublished) {
+            const isExplicitBackdate = Boolean(!post.scheduledDate && post.publishDateUserSet === true && post.date && post.date < todayIso);
+            if (isExplicitBackdate) {
+              post.publishedDate = post.date;
+              const parts = post.date.split('-').map(Number);
+              post.publishedAt = (parts.length === 3) ? new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime() : now;
+              post.editedDate = todayIso;
+              post.editedAt = now;
+            } else {
+              const pubDate = post.scheduledDate || todayIso;
+              post.date = pubDate;
+              post.publishedDate = pubDate;
+              post.publishedAt = now;
+            }
+            delete post.rssPubDate;
+          }
+
           post.scheduled = false;
           delete post.scheduledAt;
           delete post.scheduledTime;
@@ -348,19 +431,32 @@
             window.currentDraft.everPublished = true;
             window.currentDraft.publishedSlug = post.publishedSlug;
             window.currentDraft.slugCommitted = true;
+            window.currentDraft.date = post.date;
             window.currentDraft.publishedDate = post.publishedDate;
-            window.currentDraft.publishedAt = now;
+            window.currentDraft.publishedAt = post.publishedAt;
+            window.currentDraft.updatedAt = post.updatedAt;
+            window.currentDraft.editedDate = post.editedDate;
+            window.currentDraft.editedAt = post.editedAt;
             window.currentDraft.scheduled = false;
+            delete window.currentDraft.rssPubDate;
             delete window.currentDraft.scheduledAt;
+            delete window.currentDraft.scheduledTime;
+            delete window.currentDraft.scheduledDate;
+            syncDateInputs(post.date);
           }
 
           if (typeof window.logActivity === 'function') {
             window.logActivity('post', {
               id: post.id,
               title: post.title || 'Untitled Post',
+              status: 'published',
               action: 'published',
               slug: post.slug || '',
-              featuredImage: post.featuredImage || post.coverImage || ''
+              featuredImage: post.featuredImage || post.coverImage || '',
+              publishedDate: post.publishedDate,
+              publishedAt: post.publishedAt,
+              updatedAt: post.updatedAt,
+              publishDateUserSet: Boolean(post.publishDateUserSet)
             }, post.publishedAt);
           }
 
@@ -392,7 +488,7 @@
     const selectedVal = (inputEl.value || '').trim();
     if (!selectedVal) return;
 
-    const todayIso = typeof window.getLocalIsoDate === 'function' ? window.getLocalIsoDate() : new Date().toISOString().split('T')[0];
+    const todayIso = typeof window.getLocalIsoDate === 'function' ? window.getLocalIsoDate() : new Date().toLocaleDateString('en-CA');
 
     if (selectedVal > todayIso) {
       // Future date chosen! Prompt user
@@ -411,13 +507,21 @@
       }
       if (draft.status === 'published') {
         draft.publishedDate = selectedVal;
-        const parts = selectedVal.split('-').map(Number);
-        if (parts.length === 3) {
-          draft.publishedAt = new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime();
-        }
         if (selectedVal < todayIso) {
+          const parts = selectedVal.split('-').map(Number);
+          if (parts.length === 3) {
+            draft.publishedAt = new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime();
+            delete draft.rssPubDate;
+          }
           draft.editedDate = todayIso;
           draft.editedAt = Date.now();
+        } else {
+          const existingPubAt = Number(draft.publishedAt) || 0;
+          const existingDay = existingPubAt ? toLocalIsoDay(existingPubAt) : '';
+          if (!existingPubAt || existingDay !== selectedVal || isExactLocalNoon(existingPubAt, selectedVal)) {
+            draft.publishedAt = Date.now();
+            delete draft.rssPubDate;
+          }
         }
       }
 

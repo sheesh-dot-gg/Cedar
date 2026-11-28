@@ -4973,6 +4973,14 @@ Whatever your workflow, Cedar handles the file structure behind the scenes—so 
       return r1 || r2;
     },
 
+    clearAll() {
+      this._posts.clear();
+      this._pages.clear();
+      this._syncWindowDrafts();
+      currentDraft = null;
+      if (typeof window !== 'undefined') window.currentDraft = null;
+    },
+
     _syncWindowDrafts() {
       const all = this.getAllDrafts();
       drafts.length = 0;
@@ -5103,9 +5111,29 @@ Whatever your workflow, Cedar handles the file structure behind the scenes—so 
         }
       }
 
-      // Heal legacy backdated createdAt (-1d / -2d) on built-in pages so fresh blogs show "Just now" and sort All, About, Links, RSS
-      const blogCreatedTs = Number((window.projectConfig && window.projectConfig.createdAt) || 0);
-      if (blogCreatedTs > 0) {
+      // Heal legacy backdated or freshly-clobbered createdAt on built-in pages so blogs with existing posts
+      // preserve their original creation time instead of showing "All/About/Links/RSS page created Just now".
+      let earliestPostTs = Infinity;
+      for (const p of this._posts.values()) {
+        if (!p || p.type === 'page' || p.type === 'note') continue;
+        const cTs = Number(p.createdAt);
+        const pTs = Number(p.publishedAt);
+        if (Number.isFinite(cTs) && cTs > 1000000000000 && cTs < earliestPostTs) earliestPostTs = cTs;
+        if (Number.isFinite(pTs) && pTs > 1000000000000 && pTs < earliestPostTs) earliestPostTs = pTs;
+      }
+      const rawBlogCreatedTs = Number((window.projectConfig && window.projectConfig.createdAt) || 0);
+      let effectiveBlogCreatedTs = rawBlogCreatedTs;
+      if (earliestPostTs < Infinity) {
+        const clampedBlogTs = (rawBlogCreatedTs > 0 && rawBlogCreatedTs <= earliestPostTs - 10000)
+          ? rawBlogCreatedTs
+          : (earliestPostTs - 10000);
+        if (window.projectConfig && (!rawBlogCreatedTs || rawBlogCreatedTs > earliestPostTs)) {
+          window.projectConfig.createdAt = clampedBlogTs;
+        }
+        effectiveBlogCreatedTs = clampedBlogTs;
+      }
+
+      if (effectiveBlogCreatedTs > 0) {
         const builtInOrderOffsets = [
           { draft: allDraft, offset: 3 },
           { draft: aboutDraft, offset: 2 },
@@ -5113,16 +5141,20 @@ Whatever your workflow, Cedar handles the file structure behind the scenes—so 
           { draft: rssDraft, offset: 0 }
         ];
         builtInOrderOffsets.forEach(({ draft, offset }) => {
-          if (draft && (!draft.createdAt || draft.createdAt < blogCreatedTs - 10000)) {
-            const targetTs = blogCreatedTs + offset;
+          if (!draft) return;
+          const needsHeal = !draft.createdAt ||
+            draft.createdAt < effectiveBlogCreatedTs - 10000 ||
+            (earliestPostTs < Infinity && draft.createdAt > earliestPostTs);
+          if (needsHeal) {
+            const targetTs = effectiveBlogCreatedTs + offset;
             draft.createdAt = targetTs;
-            if (!draft.updatedAt || draft.updatedAt < blogCreatedTs - 10000) {
+            if (!draft.updatedAt || draft.updatedAt < effectiveBlogCreatedTs - 10000 || (earliestPostTs < Infinity && draft.updatedAt > earliestPostTs)) {
               draft.updatedAt = targetTs;
             }
-            if (!draft.publishedAt || draft.publishedAt < blogCreatedTs - 10000) {
-              draft.publishedAt = targetTs;
-            }
-            const isoDay = new Date(targetTs).toISOString().split('T')[0];
+            draft.publishedAt = targetTs;
+            const isoDay = (typeof getLocalIsoDate === 'function')
+              ? getLocalIsoDate(targetTs)
+              : new Date(targetTs).toISOString().split('T')[0];
             draft.date = isoDay;
             draft.publishedDate = isoDay;
           }
@@ -5594,7 +5626,7 @@ Whatever your workflow, Cedar handles the file structure behind the scenes—so 
                 d.publishedAt = pubNoonTs;
               }
             } else if (!d.publishedAt) {
-              d.publishedAt = d.createdAt || Date.now();
+              d.publishedAt = d.updatedAt || Date.now();
             }
           }
           this._posts.set(d.id, d);
@@ -6956,7 +6988,9 @@ Whatever your workflow, Cedar handles the file structure behind the scenes—so 
 
     if (!item) return;
 
+    const wasPublished = item.status === 'published';
     const wasEverPublished = Boolean(item.status === 'published' || item.everPublished || item.publishedAt || item.publishedDate || item.publishedSlug);
+    const nowTs = Date.now();
     item.status = newStatus;
 
     if (newStatus === 'published') {
@@ -6978,39 +7012,57 @@ Whatever your workflow, Cedar handles the file structure behind the scenes—so 
       item.slugCommitted = true;
     }
 
-    item.updatedAt = Date.now();
+    item.updatedAt = nowTs;
 
     if (window.CedarStore && typeof window.CedarStore.recordStatusChange === 'function') {
       window.CedarStore.recordStatusChange(id);
     }
-    if (window.CedarStore && typeof window.CedarStore.upsert === 'function') {
-      window.CedarStore.upsert(item);
-    }
-
-
 
     const todayIso = typeof getLocalIsoDate === 'function' ? getLocalIsoDate() : new Date().toLocaleDateString('en-CA');
 
     if (newStatus === 'published') {
-
-      const pubDate = item.publishedDate || item.date || todayIso;
-
-      item.publishedDate = pubDate;
-
-      const parts = String(pubDate).split('-').map(Number);
-
-      if (pubDate < todayIso) {
-
-        item.publishedAt = (parts.length === 3) ? new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime() : Date.now();
-
-        item.editedDate = todayIso;
-
-        item.editedAt = Date.now();
-
+      if (!wasPublished) {
+        const isExplicitBackdate = Boolean(item.publishDateUserSet === true && item.date && item.date < todayIso);
+        if (isExplicitBackdate) {
+          item.publishedDate = item.date;
+          const parts = String(item.date).split('-').map(Number);
+          item.publishedAt = (parts.length === 3) ? new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime() : nowTs;
+          item.editedDate = todayIso;
+          item.editedAt = nowTs;
+        } else {
+          item.date = todayIso;
+          item.publishedDate = todayIso;
+          item.publishedAt = nowTs;
+        }
+        delete item.rssPubDate;
       } else {
-
-        if (!item.publishedAt) item.publishedAt = Date.now();
-
+        const pubDate = item.publishedDate || item.date || todayIso;
+        item.date = pubDate;
+        item.publishedDate = pubDate;
+        const existingPubAt = Number(item.publishedAt) || 0;
+        const existingDay = existingPubAt
+          ? (typeof getLocalIsoDate === 'function' ? getLocalIsoDate(existingPubAt) : new Date(existingPubAt).toLocaleDateString('en-CA'))
+          : '';
+        const parts = String(pubDate).split('-').map(Number);
+        const noonTs = (parts.length === 3) ? new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime() : null;
+        const existingDateObj = existingPubAt ? new Date(existingPubAt) : null;
+        const isExactNoon = Boolean(
+          existingPubAt &&
+          ((noonTs !== null && existingPubAt === noonTs) ||
+           (existingDateObj && existingDateObj.getHours() === 12 && existingDateObj.getMinutes() === 0 && existingDateObj.getSeconds() === 0 && existingDateObj.getMilliseconds() === 0))
+        );
+        const movedDay = Boolean(pubDate && existingDay && existingDay !== pubDate);
+        if (pubDate < todayIso) {
+          if (!existingPubAt || movedDay) {
+            item.publishedAt = noonTs !== null ? noonTs : nowTs;
+            delete item.rssPubDate;
+          }
+        } else if (!existingPubAt || movedDay || isExactNoon) {
+          item.publishedAt = nowTs;
+          delete item.rssPubDate;
+        }
+        item.editedDate = todayIso;
+        item.editedAt = nowTs;
       }
 
       item.scheduled = false;
@@ -7052,15 +7104,21 @@ Whatever your workflow, Cedar handles the file structure behind the scenes—so 
 
     }
 
-
+    if (window.CedarStore && typeof window.CedarStore.upsert === 'function') {
+      window.CedarStore.upsert(item);
+    }
 
     if (currentDraft && currentDraft.id === id) {
 
       currentDraft.status = item.status;
 
+      currentDraft.date = item.date;
+
       currentDraft.publishedDate = item.publishedDate;
 
       currentDraft.publishedAt = item.publishedAt;
+
+      currentDraft.updatedAt = item.updatedAt;
 
       currentDraft.editedDate = item.editedDate;
 
@@ -7068,11 +7126,35 @@ Whatever your workflow, Cedar handles the file structure behind the scenes—so 
 
       currentDraft.scheduled = item.scheduled;
 
+      if (!('rssPubDate' in item)) {
+        delete currentDraft.rssPubDate;
+      }
+
     }
 
-
-
     saveDraftsToStorage();
+
+    if (newStatus === 'published' && item.type !== 'page' && typeof window.logActivity === 'function') {
+      window.logActivity('post', {
+        id: item.id,
+        slug: item.slug || '',
+        title: item.title || 'Untitled Post',
+        subtitle: item.subtitle || '',
+        authorName: item.authorName || (typeof item.author === 'string' ? item.author : item.author?.name) || '',
+        authorAvatar: item.authorAvatar || '',
+        featuredImage: item.featuredImage || item.coverImage || '',
+        bodyExcerpt: typeof window.extractPlainBodyExcerpt === 'function'
+          ? window.extractPlainBodyExcerpt(item.markdown || item.html || '', 80)
+          : '',
+        images: Array.isArray(item.images) ? item.images : [],
+        status: 'published',
+        action: 'published',
+        publishedDate: item.publishedDate,
+        publishedAt: item.publishedAt,
+        updatedAt: item.updatedAt,
+        publishDateUserSet: Boolean(item.publishDateUserSet)
+      }, item.publishedAt);
+    }
 
     renderDashboard();
 

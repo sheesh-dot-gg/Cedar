@@ -944,21 +944,75 @@
     if (statusSelect) {
       statusSelect.addEventListener('change', () => {
         if (currentDraft) {
+          const wasPublished = currentDraft.status === 'published';
+          const nowTs = Date.now();
           const newStatus = statusSelect.value;
           currentDraft.status = newStatus;
-          currentDraft.updatedAt = Date.now();
+          currentDraft.updatedAt = nowTs;
           const todayIso = typeof window.getLocalIsoDate === 'function' ? window.getLocalIsoDate() : new Date().toLocaleDateString('en-CA');
           if (newStatus === 'published') {
-            const pubDate = currentDraft.publishedDate || currentDraft.date || todayIso;
-            currentDraft.publishedDate = pubDate;
-            const parts = String(pubDate).split('-').map(Number);
-            if (pubDate < todayIso) {
-              currentDraft.publishedAt = (parts.length === 3) ? new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime() : Date.now();
-              currentDraft.editedDate = todayIso;
-              currentDraft.editedAt = Date.now();
-            } else if (!currentDraft.publishedAt) {
-              currentDraft.publishedAt = Date.now();
+            currentDraft.everPublished = true;
+            if (!currentDraft.publishedSlug && currentDraft.slug) {
+              currentDraft.publishedSlug = currentDraft.slug;
             }
+            currentDraft.slugCommitted = true;
+            delete currentDraft.userUnpublished;
+            try { localStorage.removeItem('cedar_user_unpublished_' + currentDraft.id); } catch (e) {}
+
+            if (!wasPublished) {
+              const isExplicitBackdate = Boolean(currentDraft.publishDateUserSet === true && currentDraft.date && currentDraft.date < todayIso);
+              if (isExplicitBackdate) {
+                currentDraft.publishedDate = currentDraft.date;
+                const parts = String(currentDraft.date).split('-').map(Number);
+                currentDraft.publishedAt = (parts.length === 3) ? new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime() : nowTs;
+                currentDraft.editedDate = todayIso;
+                currentDraft.editedAt = nowTs;
+              } else {
+                currentDraft.date = todayIso;
+                currentDraft.publishedDate = todayIso;
+                currentDraft.publishedAt = nowTs;
+              }
+              delete currentDraft.rssPubDate;
+            } else {
+              const pubDate = currentDraft.publishedDate || currentDraft.date || todayIso;
+              currentDraft.date = pubDate;
+              currentDraft.publishedDate = pubDate;
+              const existingPubAt = Number(currentDraft.publishedAt) || 0;
+              const existingDay = existingPubAt
+                ? (typeof window.getLocalIsoDate === 'function' ? window.getLocalIsoDate(existingPubAt) : new Date(existingPubAt).toLocaleDateString('en-CA'))
+                : '';
+              const parts = String(pubDate).split('-').map(Number);
+              const noonTs = (parts.length === 3) ? new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime() : null;
+              const existingDateObj = existingPubAt ? new Date(existingPubAt) : null;
+              const isExactNoon = Boolean(
+                existingPubAt &&
+                ((noonTs !== null && existingPubAt === noonTs) ||
+                 (existingDateObj && existingDateObj.getHours() === 12 && existingDateObj.getMinutes() === 0 && existingDateObj.getSeconds() === 0 && existingDateObj.getMilliseconds() === 0))
+              );
+              const movedDay = Boolean(pubDate && existingDay && existingDay !== pubDate);
+              if (pubDate < todayIso) {
+                if (!existingPubAt || movedDay) {
+                  currentDraft.publishedAt = noonTs !== null ? noonTs : nowTs;
+                  delete currentDraft.rssPubDate;
+                }
+              } else if (!existingPubAt || movedDay || isExactNoon) {
+                currentDraft.publishedAt = nowTs;
+                delete currentDraft.rssPubDate;
+              }
+              currentDraft.editedDate = todayIso;
+              currentDraft.editedAt = nowTs;
+            }
+
+            const metaDateEl = document.getElementById('meta-date');
+            if (metaDateEl) metaDateEl.value = currentDraft.date || '';
+            const setupDateEl = document.getElementById('setup-post-date');
+            if (setupDateEl) setupDateEl.value = currentDraft.date || '';
+            const previewDateEl = document.getElementById('preview-date');
+            if (previewDateEl && typeof window.formatDateDisplay === 'function') {
+              previewDateEl.textContent = window.formatDateDisplay(currentDraft.date);
+              previewDateEl.setAttribute('datetime', currentDraft.date || '');
+            }
+
             currentDraft.scheduled = false;
             delete currentDraft.scheduledAt;
             delete currentDraft.scheduledTime;
@@ -970,6 +1024,27 @@
             delete currentDraft.scheduledDate;
           }
           saveDraftsToStorage();
+          if (newStatus === 'published' && currentDraft.type !== 'page' && typeof window.logActivity === 'function') {
+            window.logActivity('post', {
+              id: currentDraft.id,
+              slug: currentDraft.slug || '',
+              title: currentDraft.title || 'Untitled Post',
+              subtitle: currentDraft.subtitle || '',
+              authorName: currentDraft.authorName || (typeof currentDraft.author === 'string' ? currentDraft.author : currentDraft.author?.name) || '',
+              authorAvatar: currentDraft.authorAvatar || '',
+              featuredImage: currentDraft.featuredImage || currentDraft.coverImage || '',
+              bodyExcerpt: typeof window.extractPlainBodyExcerpt === 'function'
+                ? window.extractPlainBodyExcerpt(currentDraft.markdown || currentDraft.html || '', 80)
+                : '',
+              images: Array.isArray(currentDraft.images) ? currentDraft.images : [],
+              status: 'published',
+              action: 'published',
+              publishedDate: currentDraft.publishedDate,
+              publishedAt: currentDraft.publishedAt,
+              updatedAt: currentDraft.updatedAt,
+              publishDateUserSet: Boolean(currentDraft.publishDateUserSet)
+            }, currentDraft.publishedAt);
+          }
           showToast(`Status changed to ${currentDraft.status.toUpperCase()}`);
         }
       });

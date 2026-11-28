@@ -2216,18 +2216,36 @@
           (window.Cedar.scheduler || window.Outpost.scheduler).handleDateChange(dateInput, currentDraft);
           return;
         }
-        currentDraft.date = dateInput.value;
+        const selectedVal = (dateInput.value || '').trim();
+        currentDraft.date = selectedVal;
         currentDraft.publishDateUserSet = true;
         if (currentDraft.status === 'published') {
-          currentDraft.publishedDate = dateInput.value;
-          const parts = String(dateInput.value).split('-').map(Number);
-          if (parts.length === 3) {
-            currentDraft.publishedAt = new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime();
-          }
+          currentDraft.publishedDate = selectedVal;
           const todayIso = typeof getLocalIsoDate === 'function' ? getLocalIsoDate() : new Date().toLocaleDateString('en-CA');
-          if (dateInput.value < todayIso) {
+          const parts = String(selectedVal).split('-').map(Number);
+          const noonTs = (parts.length === 3) ? new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime() : null;
+          if (selectedVal < todayIso) {
+            if (noonTs !== null) {
+              currentDraft.publishedAt = noonTs;
+              delete currentDraft.rssPubDate;
+            }
             currentDraft.editedDate = todayIso;
             currentDraft.editedAt = Date.now();
+          } else {
+            const existingPubAt = Number(currentDraft.publishedAt) || 0;
+            const existingDay = existingPubAt
+              ? (typeof getLocalIsoDate === 'function' ? getLocalIsoDate(existingPubAt) : new Date(existingPubAt).toLocaleDateString('en-CA'))
+              : '';
+            const existingDateObj = existingPubAt ? new Date(existingPubAt) : null;
+            const isExactNoon = Boolean(
+              existingPubAt &&
+              ((noonTs !== null && existingPubAt === noonTs) ||
+               (existingDateObj && existingDateObj.getHours() === 12 && existingDateObj.getMinutes() === 0 && existingDateObj.getSeconds() === 0 && existingDateObj.getMilliseconds() === 0))
+            );
+            if (!existingPubAt || existingDay !== selectedVal || isExactNoon) {
+              currentDraft.publishedAt = Date.now();
+              delete currentDraft.rssPubDate;
+            }
           }
         }
         const metaDate = document.getElementById('meta-date');
@@ -3167,10 +3185,7 @@
       }
 
       const dateInput = document.getElementById('setup-post-date');
-      if (dateInput && dateInput.value) {
-        currentDraft.date = dateInput.value;
-        currentDraft.publishedDate = dateInput.value;
-      }
+      const chosenDateInputVal = (dateInput && dateInput.value) ? dateInput.value.trim() : '';
 
       const seoKeywords = document.getElementById('setup-seo-keywords');
       if (seoKeywords) currentDraft.keywords = seoKeywords.value.trim();
@@ -3261,26 +3276,69 @@
       const nowTs = Date.now();
       currentDraft.updatedAt = nowTs;
       const localToday = typeof getLocalIsoDate === 'function' ? getLocalIsoDate() : new Date().toLocaleDateString('en-CA');
-      const pubDateVal = (dateInput && dateInput.value) || currentDraft.date || localToday;
-      currentDraft.date = pubDateVal;
-      currentDraft.publishedDate = pubDateVal;
+      const chosenDate = chosenDateInputVal || currentDraft.date || localToday;
+      const toLocalDay = (ts) => {
+        if (!ts) return '';
+        return typeof getLocalIsoDate === 'function' ? getLocalIsoDate(ts) : new Date(ts).toLocaleDateString('en-CA');
+      };
+      const getNoonTs = (isoDate) => {
+        const dp = String(isoDate || '').split('-').map(Number);
+        return (dp.length === 3 && dp.every(Number.isFinite))
+          ? new Date(dp[0], dp[1] - 1, dp[2], 12, 0, 0, 0).getTime()
+          : nowTs;
+      };
+      const isExactNoon = (ts, isoDate) => {
+        const num = Number(ts);
+        if (!Number.isFinite(num) || num <= 0) return false;
+        if (isoDate && num === getNoonTs(isoDate)) return true;
+        const d = new Date(num);
+        return d.getHours() === 12 && d.getMinutes() === 0 && d.getSeconds() === 0 && d.getMilliseconds() === 0;
+      };
 
-      const dateParts = pubDateVal.split('-').map(Number);
-      const pubNoonTs = (dateParts.length === 3) ? new Date(dateParts[0], dateParts[1] - 1, dateParts[2], 12, 0, 0, 0).getTime() : nowTs;
-
-      if (pubDateVal < localToday) {
-        // Backdated post published or edited today!
-        currentDraft.publishedAt = pubNoonTs;
-        currentDraft.editedDate = localToday;
-        currentDraft.editedAt = nowTs;
-      } else {
-        if (!currentDraft.publishedAt || wasPublished) {
+      if (!wasPublished) {
+        const isExplicitBackdate = Boolean(currentDraft.publishDateUserSet === true && chosenDate && chosenDate < localToday);
+        if (isExplicitBackdate) {
+          currentDraft.date = chosenDate;
+          currentDraft.publishedDate = chosenDate;
+          currentDraft.publishedAt = getNoonTs(chosenDate);
+          currentDraft.editedDate = localToday;
+          currentDraft.editedAt = nowTs;
+        } else {
+          currentDraft.date = localToday;
+          currentDraft.publishedDate = localToday;
           currentDraft.publishedAt = nowTs;
         }
-        if (wasPublished) {
-          currentDraft.editedAt = nowTs;
-          currentDraft.editedDate = localToday;
+        delete currentDraft.rssPubDate;
+      } else {
+        const pubDateVal = chosenDate || currentDraft.publishedDate || localToday;
+        currentDraft.date = pubDateVal;
+        currentDraft.publishedDate = pubDateVal;
+
+        const existingPubAt = Number(currentDraft.publishedAt) || 0;
+        const existingPubDay = existingPubAt ? toLocalDay(existingPubAt) : '';
+        const movedCalendarDay = Boolean(pubDateVal && existingPubDay && existingPubDay !== pubDateVal);
+        const noonClobbered = isExactNoon(existingPubAt, pubDateVal);
+
+        if (pubDateVal < localToday) {
+          if (!existingPubAt || movedCalendarDay) {
+            currentDraft.publishedAt = getNoonTs(pubDateVal);
+            delete currentDraft.rssPubDate;
+          }
+        } else if (!existingPubAt || movedCalendarDay || noonClobbered) {
+          currentDraft.publishedAt = nowTs;
+          delete currentDraft.rssPubDate;
         }
+        currentDraft.editedDate = localToday;
+        currentDraft.editedAt = nowTs;
+      }
+
+      if (dateInput) dateInput.value = currentDraft.date;
+      const metaDateEl = document.getElementById('meta-date');
+      if (metaDateEl) metaDateEl.value = currentDraft.date;
+      const previewDateEl = document.getElementById('preview-date');
+      if (previewDateEl && typeof formatDateDisplay === 'function') {
+        previewDateEl.textContent = formatDateDisplay(currentDraft.date);
+        previewDateEl.setAttribute('datetime', currentDraft.date || '');
       }
 
       // Clear any lingering scheduled state
@@ -3313,6 +3371,27 @@
       // Save drafts to storage
       if (typeof saveDraftsToStorage === 'function') {
         await saveDraftsToStorage();
+      }
+      if (currentDraft && currentDraft.type !== 'page' && typeof window.logActivity === 'function') {
+        window.logActivity('post', {
+          id: currentDraft.id,
+          slug: currentDraft.slug || '',
+          title: currentDraft.title || 'Untitled Post',
+          subtitle: currentDraft.subtitle || '',
+          authorName: currentDraft.authorName || (typeof currentDraft.author === 'string' ? currentDraft.author : currentDraft.author?.name) || '',
+          authorAvatar: currentDraft.authorAvatar || '',
+          featuredImage: currentDraft.featuredImage || currentDraft.coverImage || '',
+          bodyExcerpt: typeof window.extractPlainBodyExcerpt === 'function'
+            ? window.extractPlainBodyExcerpt(currentDraft.markdown || currentDraft.html || '', 80)
+            : '',
+          images: Array.isArray(currentDraft.images) ? currentDraft.images : [],
+          status: 'published',
+          action: 'published',
+          publishedDate: currentDraft.publishedDate,
+          publishedAt: currentDraft.publishedAt,
+          updatedAt: currentDraft.updatedAt,
+          publishDateUserSet: Boolean(currentDraft.publishDateUserSet)
+        }, currentDraft.publishedAt);
       }
       const elapsedModalPub = Date.now() - modalPublishStartTs;
       if (elapsedModalPub < 380) {

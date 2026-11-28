@@ -220,6 +220,106 @@
     return log;
   }
 
+  function getLocalDayString(ts) {
+    if (!ts) return '';
+    try {
+      if (typeof window !== 'undefined' && typeof window.getLocalIsoDate === 'function') {
+        return window.getLocalIsoDate(ts);
+      }
+      const d = (ts instanceof Date) ? ts : new Date(ts);
+      if (isNaN(d.getTime())) return '';
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function getLocalNoonTimestamp(isoDate) {
+    const m = String(isoDate || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return null;
+    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0, 0).getTime();
+  }
+
+  function isExactLocalNoon(ts, isoDate) {
+    const num = Number(ts);
+    if (!Number.isFinite(num) || num <= 0) return false;
+    const noonTs = getLocalNoonTimestamp(isoDate);
+    if (noonTs !== null && num === noonTs) return true;
+    const d = new Date(num);
+    return d.getHours() === 12 && d.getMinutes() === 0 && d.getSeconds() === 0 && d.getMilliseconds() === 0;
+  }
+
+  /**
+   * Resolves the canonical activity timestamp for a post or post-like object.
+   * Drafts retain draft creation/edit time; published posts preserve real publish
+   * timestamps unless explicitly backdated to a past calendar day.
+   */
+  function resolvePostActivityTimestamp(post, fallbackTs) {
+    const fallbackParsed = Number(fallbackTs);
+    const fallbackNum = (Number.isFinite(fallbackParsed) && fallbackParsed > 0) ? fallbackParsed : null;
+    if (!post || typeof post !== 'object') {
+      return fallbackNum || Date.now();
+    }
+
+    const isPublished = post.status === 'published' || post.action === 'published';
+    if (!isPublished) {
+      const created = Number(post.createdAt);
+      const updated = Number(post.updatedAt);
+      return (Number.isFinite(created) && created > 0 ? created : null) ||
+             (Number.isFinite(updated) && updated > 0 ? updated : null) ||
+             fallbackNum ||
+             Date.now();
+    }
+
+    const todayIso = getLocalDayString(Date.now());
+    const rawPubDate = String(post.publishedDate || '').trim();
+    const pubDate = /^\d{4}-\d{2}-\d{2}$/.test(rawPubDate) ? rawPubDate : null;
+    const rawPubAt = Number(post.publishedAt);
+    let pubAt = (Number.isFinite(rawPubAt) && rawPubAt > 0) ? rawPubAt : null;
+    const rawUpdated = Number(post.updatedAt);
+    const updatedAt = (Number.isFinite(rawUpdated) && rawUpdated > 0) ? rawUpdated : null;
+
+    // Self-heal already-clobbered posts published today without an explicit user date override
+    if (
+      post.status === 'published' &&
+      !post.publishDateUserSet &&
+      pubDate &&
+      pubAt &&
+      isExactLocalNoon(pubAt, pubDate) &&
+      updatedAt &&
+      getLocalDayString(updatedAt) === pubDate
+    ) {
+      post.publishedAt = updatedAt;
+      pubAt = updatedAt;
+    }
+
+    if (!pubDate) {
+      return pubAt || fallbackNum || updatedAt || Date.now();
+    }
+
+    if (pubAt && getLocalDayString(pubAt) === pubDate) {
+      return pubAt;
+    }
+
+    if (todayIso && pubDate < todayIso) {
+      return getLocalNoonTimestamp(pubDate) || pubAt || updatedAt || fallbackNum || Date.now();
+    }
+
+    if (fallbackNum && getLocalDayString(fallbackNum) === pubDate && !isExactLocalNoon(fallbackNum, pubDate)) {
+      return fallbackNum;
+    }
+
+    if (pubDate === todayIso) {
+      return updatedAt || Date.now();
+    }
+
+    return pubAt || updatedAt || fallbackNum || Date.now();
+  }
+  window.resolvePostActivityTimestamp = resolvePostActivityTimestamp;
+
   /**
    * Record a new user activity into the log.
    */
@@ -229,11 +329,15 @@
     if (type === 'page' && data && (data.id === 'page_about_cedar' || data.slug === 'about-cedar' || String(data.title || '').trim().toLowerCase() === 'about cedar')) return null;
     const log = getActivityLog();
     let timestamp = customTimestamp;
-    if (!timestamp && type === 'post' && data && (data.action === 'published' || data.status === 'published') && data.publishedDate) {
-      const parts = String(data.publishedDate).split('-').map(Number);
-      if (parts.length === 3) {
-        timestamp = new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime();
+    if (type === 'post') {
+      const postLike = Object.assign({}, data);
+      if (data && (data.action === 'published' || data.status === 'published')) {
+        postLike.status = 'published';
       }
+      if (!postLike.publishedAt && customTimestamp) {
+        postLike.publishedAt = customTimestamp;
+      }
+      timestamp = resolvePostActivityTimestamp(postLike, customTimestamp || Date.now());
     }
     if (!timestamp) timestamp = Date.now();
 
@@ -242,25 +346,27 @@
       const existingIdx = log.findIndex(e => e.type === type && ((e.data && e.data.id === data.id) || e.id === `synth-${type}-${data.id}`));
       if (existingIdx !== -1) {
         const existing = log[existingIdx];
-        if (type === 'post' && (data.action === 'published' || data.status === 'published' || existing.data?.status === 'published')) {
-          const pDate = data.publishedDate || existing.data?.publishedDate;
-          if (pDate) {
-            const parts = String(pDate).split('-').map(Number);
-            if (parts.length === 3) {
-              existing.timestamp = new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime();
-            } else {
-              existing.timestamp = timestamp;
-            }
-          } else {
-            existing.timestamp = timestamp;
+        const prevTitle = existing.data && existing.data.title;
+        const mergedData = Object.assign({}, existing.data, data);
+        if (data.title && data.title !== 'Untitled Post') {
+          mergedData.title = data.title;
+        } else if (prevTitle && prevTitle !== 'Untitled Post' && (!data.title || data.title === 'Untitled Post')) {
+          mergedData.title = prevTitle;
+        }
+        if (type === 'post') {
+          const effectiveStatus = data.status || (data.action === 'published' ? 'published' : existing.data?.status);
+          const postLike = Object.assign({}, mergedData, {
+            status: effectiveStatus,
+            publishedAt: data.publishedAt || customTimestamp || (effectiveStatus === 'published' ? existing.data?.publishedAt : null)
+          });
+          existing.timestamp = resolvePostActivityTimestamp(postLike, customTimestamp || existing.timestamp || Date.now());
+          if (effectiveStatus === 'published') {
+            mergedData.publishedAt = existing.timestamp;
           }
         } else {
           existing.timestamp = timestamp;
         }
-        existing.data = Object.assign({}, existing.data, data);
-        if (data.title && data.title !== 'Untitled Post') {
-          existing.data.title = data.title;
-        }
+        existing.data = mergedData;
         log.splice(existingIdx, 1);
         log.unshift(existing);
         log.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
@@ -429,13 +535,7 @@
         if ((!post.title || post.title === 'Untitled Post') && (!post.subtitle || !post.subtitle.trim()) && (!post.markdown || !post.markdown.trim()) && (!post.images || post.images.length === 0)) {
           return;
         }
-        let postTimestamp = post.publishedAt || post.createdAt || post.updatedAt || Date.now();
-        if (post.status === 'published' && post.publishedDate) {
-          const parts = String(post.publishedDate).split('-').map(Number);
-          if (parts.length === 3) {
-            postTimestamp = new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime();
-          }
-        }
+        const postTimestamp = resolvePostActivityTimestamp(post);
         syntheticItems.push({
           id: 'synth-post-' + post.id,
           type: 'post',
@@ -451,6 +551,10 @@
             bodyExcerpt: extractPlainBodyExcerpt(post.markdown || post.html || ''),
             status: post.status || 'draft',
             action: post.status === 'published' ? 'published' : 'created',
+            publishedDate: post.publishedDate || null,
+            publishedAt: post.status === 'published' ? postTimestamp : null,
+            createdAt: post.createdAt || null,
+            updatedAt: post.updatedAt || null,
             images: Array.isArray(post.images) ? post.images : []
           }
         });
@@ -622,6 +726,7 @@
     });
 
     let addedCount = 0;
+    let healedDraftTimestamps = false;
 
     const loggedCategoryNames = new Set();
     log.forEach(item => {
@@ -696,16 +801,33 @@
               const excerpt = extractPlainBodyExcerpt(matchDraft.markdown || matchDraft.html || '', 80);
               if (excerpt) entry.data.bodyExcerpt = excerpt;
               if (matchDraft.status === 'published') {
+                const prevPubAt = matchDraft.publishedAt;
+                const prevEntryTs = entry.timestamp;
                 entry.data.status = 'published';
                 entry.data.action = 'published';
                 if (matchDraft.publishedDate) {
-                  const parts = String(matchDraft.publishedDate).split('-').map(Number);
-                  if (parts.length === 3) {
-                    entry.timestamp = new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0).getTime();
-                    matchDraft.publishedAt = entry.timestamp;
-                  }
-                } else if (matchDraft.publishedAt) {
-                  entry.timestamp = matchDraft.publishedAt;
+                  entry.data.publishedDate = matchDraft.publishedDate;
+                }
+                const resolvedTs = resolvePostActivityTimestamp(matchDraft, entry.timestamp);
+                entry.timestamp = resolvedTs;
+                entry.data.publishedAt = resolvedTs;
+                if (!matchDraft.publishedAt || prevPubAt !== matchDraft.publishedAt) {
+                  matchDraft.publishedAt = resolvedTs;
+                  healedDraftTimestamps = true;
+                }
+                if (prevEntryTs !== resolvedTs) {
+                  addedCount++;
+                }
+              } else {
+                const prevEntryTs = entry.timestamp;
+                entry.data.status = matchDraft.status || 'draft';
+                if (entry.data.action === 'published') {
+                  entry.data.action = 'created';
+                }
+                const resolvedTs = resolvePostActivityTimestamp(matchDraft, entry.timestamp);
+                entry.timestamp = resolvedTs;
+                if (prevEntryTs !== resolvedTs) {
+                  addedCount++;
                 }
               }
             }
@@ -780,7 +902,11 @@
               addedCount++;
             }
             const blogCreatedTs = Number((getProjectConfig() && getProjectConfig().createdAt) || 0);
-            if (blogCreatedTs > 0 && (!entry.timestamp || entry.timestamp < blogCreatedTs) && matchDraft.createdAt >= blogCreatedTs) {
+            const isBuiltInCore = Boolean(matchDraft && ['page_all', 'page_about', 'page_links', 'page_rss'].includes(matchDraft.id));
+            if (isBuiltInCore && matchDraft.createdAt && entry.timestamp !== matchDraft.createdAt) {
+              entry.timestamp = matchDraft.createdAt;
+              addedCount++;
+            } else if (blogCreatedTs > 0 && (!entry.timestamp || entry.timestamp < blogCreatedTs) && matchDraft.createdAt >= blogCreatedTs) {
               entry.timestamp = matchDraft.createdAt;
               addedCount++;
             }
@@ -944,6 +1070,9 @@
 
     if (addedCount > 0 && typeof saveProjectToStorage === 'function') {
       saveProjectToStorage();
+    }
+    if (healedDraftTimestamps && typeof saveDraftsToStorage === 'function') {
+      saveDraftsToStorage();
     }
   }
 
@@ -2891,6 +3020,7 @@
 
   // Export module
   window.Cedar.dashboard.home = window.Outpost.dashboard.home = {
+    resolvePostActivityTimestamp: resolvePostActivityTimestamp,
     logActivity: logActivity,
     synthesizeInitialActivity: synthesizeInitialActivity,
     renderHomeActivityStream: renderHomeActivityStream,

@@ -234,9 +234,87 @@
   let lastSyncedFingerprints = new Map();
   let lastSyncedPostStamps = new Map();
   let boundTabUserId = '';
+  let loadedWorkspaceUserId = '';
   let hasInitializedTabSession = false;
   let authBroadcastChannel = null;
   let lastFocusCheckAt = 0;
+
+  function cancelAllPendingSyncTimers() {
+    if (syncDebounceTimer) {
+      clearTimeout(syncDebounceTimer);
+      syncDebounceTimer = null;
+    }
+    if (window.saveTimeout) {
+      clearTimeout(window.saveTimeout);
+      window.saveTimeout = null;
+    }
+  }
+
+  function setActiveWorkspaceOwner(userId) {
+    loadedWorkspaceUserId = userId ? String(userId) : '';
+    try {
+      if (loadedWorkspaceUserId) {
+        localStorage.setItem(STORAGE_KEY_ACTIVE_USER, loadedWorkspaceUserId);
+      } else {
+        localStorage.removeItem(STORAGE_KEY_ACTIVE_USER);
+      }
+    } catch (_) {}
+  }
+
+  function resetInMemoryCedarWorkspace() {
+    try {
+      if (window.CedarStore && typeof window.CedarStore.clearAll === 'function') {
+        window.CedarStore.clearAll();
+      } else {
+        window.drafts = [];
+        window.currentDraft = null;
+      }
+    } catch (_) {}
+    try {
+      if (typeof window.getDefaultProjectConfig === 'function') {
+        window.projectConfig = window.getDefaultProjectConfig();
+      } else {
+        window.projectConfig = {
+          siteTitle: 'My Cedar Site',
+          siteSubtitle: '',
+          authorName: '',
+          accentColor: '#6366f1',
+          themeMode: 'dark',
+          bgColor: '',
+          categories: [],
+          activityLog: []
+        };
+      }
+    } catch (_) {}
+    try { window.brandingFiles = null; } catch (_) {}
+    try {
+      if (window.imageRegistry instanceof Map) {
+        window.imageRegistry.clear();
+      } else {
+        window.imageRegistry = new Map();
+      }
+    } catch (_) {}
+  }
+
+  function rerenderAllCedarViews() {
+    const safeCall = (fn) => {
+      if (typeof fn === 'function') {
+        try { fn(); } catch (_) {}
+      }
+    };
+    safeCall(window.applyMediaPreferences);
+    safeCall(window.updateDesignerLogoBackground);
+    safeCall(window.renderDesigner);
+    if (window.currentView === 'links') safeCall(window.renderLinksView);
+    safeCall(window.updateCedarTitle);
+    safeCall(window.renderProjectSettings);
+    safeCall(window.renderSettingsAuthorProfile);
+    safeCall(window.renderTaxonomy);
+    safeCall(window.renderDashboard);
+    safeCall(window.renderStaticPages);
+    safeCall(window.renderHomeDashboard);
+    safeCall(window.updateAllPreviewFrames);
+  }
 
   function cleanupLegacyCrossTabState() {
     try {
@@ -302,9 +380,6 @@
     hasInitializedTabSession = true;
 
     try {
-      if (boundTabUserId) {
-        localStorage.setItem(STORAGE_KEY_ACTIVE_USER, boundTabUserId);
-      }
       if (wasInitialized && authBroadcastChannel && prevBoundUid !== boundTabUserId) {
         authBroadcastChannel.postMessage({
           type: 'auth_change',
@@ -338,15 +413,15 @@
       });
       if (resp.status === 401) {
         if (currentUser) {
-          if (syncDebounceTimer) {
-            clearTimeout(syncDebounceTimer);
-            syncDebounceTimer = null;
-          }
+          cancelAllPendingSyncTimers();
           storeToken(null, false);
           currentUser = null;
+          setActiveWorkspaceOwner('');
+          await wipeCedarLocalWorkspace({ resetInMemory: true, clearActiveUser: true });
           closeAdminModal();
           updateGlobalIndicators();
           renderModalState();
+          rerenderAllCedarViews();
         }
         return;
       }
@@ -356,18 +431,21 @@
         const serverUid = (serverUser && serverUser.id) ? String(serverUser.id) : '';
         const localUid = (currentUser && currentUser.id) ? String(currentUser.id) : '';
         if (serverUid !== localUid) {
-          if (syncDebounceTimer) {
-            clearTimeout(syncDebounceTimer);
-            syncDebounceTimer = null;
-          }
+          cancelAllPendingSyncTimers();
+          loadedWorkspaceUserId = '';
           currentUser = serverUser;
           if (!currentUser || !currentUser.isAdmin) {
             closeAdminModal();
           }
           updateGlobalIndicators();
-          renderModalState();
           if (currentUser) {
             await handlePostAuthCedarSync(currentUser);
+            renderModalState();
+          } else {
+            setActiveWorkspaceOwner('');
+            await wipeCedarLocalWorkspace({ resetInMemory: true, clearActiveUser: true });
+            renderModalState();
+            rerenderAllCedarViews();
           }
         }
       }
@@ -403,11 +481,22 @@
     });
   }
 
-  async function wipeCedarLocalWorkspace() {
+  async function wipeCedarLocalWorkspace(options = {}) {
+    cancelAllPendingSyncTimers();
     lastSyncedFingerprints.clear();
     lastSyncedPostStamps.clear();
     lastServerUpdatedAt = 0;
+    loadedWorkspaceUserId = '';
     try {
+      const preservedKeys = new Set([
+        STORAGE_KEY_TOKEN_PERSIST,
+        STORAGE_KEY_API,
+        STORAGE_KEY_INVITE_PASSWORDS,
+        STORAGE_KEY_USERNAME_CASING
+      ]);
+      if (!options.clearActiveUser) {
+        preservedKeys.add(STORAGE_KEY_ACTIVE_USER);
+      }
       const keysToRemove = [
         'sheesh_static_writer_drafts_v2',
         'sheesh_static_writer_active_id_v2',
@@ -441,6 +530,16 @@
         STORAGE_KEY_LAST_SYNC
       ];
       keysToRemove.forEach(k => localStorage.removeItem(k));
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (!k || preservedKeys.has(k)) continue;
+        if (k.startsWith('cedar_') || k.startsWith('outpost_') || k.startsWith('sheesh_static_writer_')) {
+          localStorage.removeItem(k);
+        }
+      }
+      if (options.clearActiveUser) {
+        localStorage.removeItem(STORAGE_KEY_ACTIVE_USER);
+      }
     } catch (_) {}
     try {
       if (window.imageRegistry instanceof Map) {
@@ -452,6 +551,9 @@
         await window.CedarVirtualStorage.clear();
       }
     } catch (_) {}
+    if (options.resetInMemory !== false) {
+      resetInMemoryCedarWorkspace();
+    }
   }
 
   let isAwaitingLocalImportChoice = false;
@@ -683,10 +785,11 @@
     } catch (_) {}
   }
 
-  async function resetCedarToFreshState() {
-    await wipeCedarLocalWorkspace();
+  async function resetCedarToFreshState(targetUserId) {
+    await wipeCedarLocalWorkspace({ resetInMemory: true });
     await apiRequest('/sync/cedar', { method: 'DELETE' }).catch(() => {});
     lastSyncedFingerprints.clear();
+    lastSyncedPostStamps.clear();
     lastServerUpdatedAt = 0;
 
     try {
@@ -694,7 +797,11 @@
       localStorage.setItem('cedar_vault_disconnected', '1');
     } catch (_) {}
 
-    window.drafts = [];
+    if (window.CedarStore && typeof window.CedarStore.hydrateFromList === 'function') {
+      window.CedarStore.hydrateFromList([]);
+    } else {
+      window.drafts = [];
+    }
     window.currentDraft = null;
     if (typeof window.getDefaultProjectConfig === 'function') {
       window.projectConfig = window.getDefaultProjectConfig();
@@ -706,7 +813,8 @@
         accentColor: '#6366f1',
         themeMode: 'dark',
         bgColor: '',
-        categories: []
+        categories: [],
+        activityLog: []
       };
     }
     if (typeof window.ensureAboutDraftExists === 'function') {
@@ -718,14 +826,10 @@
     if (typeof window.saveDraftsToStorage === 'function') {
       await window.saveDraftsToStorage();
     }
-    if (typeof window.renderDashboard === 'function') {
-      window.renderDashboard();
-    }
-    if (typeof window.renderHomeDashboard === 'function') {
-      window.renderHomeDashboard();
-    }
-    if (typeof window.updateAllPreviewFrames === 'function') {
-      window.updateAllPreviewFrames();
+    rerenderAllCedarViews();
+    const ownerId = targetUserId || (currentUser && currentUser.id ? String(currentUser.id) : '');
+    if (ownerId) {
+      setActiveWorkspaceOwner(ownerId);
     }
     await pushCedarToCloud({ deltaOnly: false });
   }
@@ -814,16 +918,25 @@
   }
 
   async function handlePostAuthCedarSync(incomingUser, options = {}) {
+    const incomingUid = (incomingUser && incomingUser.id) ? String(incomingUser.id) : '';
+    if (!incomingUid) return;
+
+    cancelAllPendingSyncTimers();
+
     const prevUserId = (() => {
-      try { return localStorage.getItem(STORAGE_KEY_ACTIVE_USER); } catch (_) { return null; }
+      try { return localStorage.getItem(STORAGE_KEY_ACTIVE_USER) || ''; } catch (_) { return ''; }
     })();
 
     const ftueModal = document.getElementById('modal-ftue');
     const wasFtueOpen = Boolean(ftueModal && ftueModal.style.display && ftueModal.style.display !== 'none');
-    const hadUnauthenticatedLocalContent = !prevUserId && hasLocalCedarContent();
+    const hadUnauthenticatedLocalContent = !prevUserId && !loadedWorkspaceUserId && hasLocalCedarContent();
+    const isSwitchingAccount = Boolean(
+      (prevUserId && prevUserId !== incomingUid) ||
+      (loadedWorkspaceUserId && loadedWorkspaceUserId !== incomingUid)
+    );
 
-    if (prevUserId && incomingUser && incomingUser.id && prevUserId !== incomingUser.id) {
-      await wipeCedarLocalWorkspace();
+    if (isSwitchingAccount) {
+      await wipeCedarLocalWorkspace({ resetInMemory: true });
     }
 
     try {
@@ -845,13 +958,13 @@
     );
     const hasRemoteCloudData = remoteRowCount > 0 || isMonkeyMan;
 
-    // When signed into a Sheesh account that already has cloud data, always select cloud data over local cache.
-    if (hasRemoteCloudData && !prevUserId && incomingUser && incomingUser.id) {
-      await wipeCedarLocalWorkspace();
+    // When signed into a Sheesh account that already has cloud data, always select cloud data over unauthenticated local cache.
+    if (hasRemoteCloudData && !prevUserId) {
+      await wipeCedarLocalWorkspace({ resetInMemory: true });
       try { localStorage.setItem('cedar_ftue_completed', '1'); } catch (_) {}
     }
 
-    if (hadUnauthenticatedLocalContent && !hasRemoteCloudData && incomingUser && incomingUser.id) {
+    if (hadUnauthenticatedLocalContent && !hasRemoteCloudData) {
       // Double-check with the server before prompting so existing cloud workspaces are never overwritten by local cache
       let verifiedEmptyCloud = true;
       try {
@@ -862,23 +975,21 @@
       } catch (_) {}
 
       if (!verifiedEmptyCloud) {
-        await wipeCedarLocalWorkspace();
+        await wipeCedarLocalWorkspace({ resetInMemory: true });
         try { localStorage.setItem('cedar_ftue_completed', '1'); } catch (_) {}
       } else {
         const choice = await promptLocalContentImportChoice();
-        try {
-          localStorage.setItem(STORAGE_KEY_ACTIVE_USER, incomingUser.id);
-        } catch (_) {}
-        renderModalState();
-
         if (choice === 'import') {
+          setActiveWorkspaceOwner(incomingUid);
+          renderModalState();
           await apiRequest('/sync/cedar', { method: 'DELETE' }).catch(() => {});
           lastSyncedFingerprints.clear();
           lastSyncedPostStamps.clear();
           await pushCedarToCloud({ deltaOnly: false });
           showTopBrowserPopup('Local content imported into your online workspace!', true);
         } else {
-          await resetCedarToFreshState();
+          await resetCedarToFreshState(incomingUid);
+          renderModalState();
           showTopBrowserPopup('Started fresh in your online workspace!', true);
         }
         closeSheeshModal();
@@ -886,13 +997,8 @@
       }
     }
 
-    if (incomingUser && incomingUser.id) {
-      try {
-        localStorage.setItem(STORAGE_KEY_ACTIVE_USER, incomingUser.id);
-      } catch (_) {}
-    }
-    renderModalState();
     await pullCedarFromCloud();
+    renderModalState();
     if (wasFtueOpen || options.closeModalAfterPull) {
       closeSheeshModal();
     }
@@ -1496,7 +1602,7 @@
     });
   }
 
-  async function uploadBatchedItemsToCedarCloud(payloadMap, deleteKeys = [], keepalive = false) {
+  async function uploadBatchedItemsToCedarCloud(payloadMap, deleteKeys = [], keepalive = false, expectedUserId = '') {
     const allKeys = Object.keys(payloadMap);
     if (allKeys.length === 0 && deleteKeys.length === 0) return;
 
@@ -1539,6 +1645,9 @@
     const workerCount = keepalive ? 1 : Math.min(3, batches.length);
     await Promise.all(Array.from({ length: workerCount }, async () => {
       while (nextIdx < batches.length) {
+        if (expectedUserId && (!currentUser || String(currentUser.id) !== expectedUserId || loadedWorkspaceUserId !== expectedUserId)) {
+          throw new Error('Aborted cloud write due to account switch.');
+        }
         const idx = nextIdx++;
         const putRes = await apiRequest('/sync/cedar', {
           method: 'PUT',
@@ -1635,7 +1744,12 @@
   }
 
   async function pushCedarToCloud(options = {}) {
-    if (!currentUser || isPullingFromCloud || isPushingToCloud) return;
+    const targetUid = (currentUser && currentUser.id) ? String(currentUser.id) : '';
+    if (!targetUid || isPullingFromCloud || isPushingToCloud) return;
+    if (loadedWorkspaceUserId !== targetUid) {
+      console.warn('[SheeshCloud] Blocked cloud push for mismatched workspace owner.');
+      return;
+    }
     isPushingToCloud = true;
     const isDeltaOnly = Boolean(options.deltaOnly);
     const payloadMap = {};
@@ -1789,7 +1903,7 @@
       const headline = document.getElementById('sheesh-sync-headline');
       if (headline) headline.textContent = 'Syncing changes...';
 
-      await uploadBatchedItemsToCedarCloud(payloadMap, deleteKeys, Boolean(options.keepalive));
+      await uploadBatchedItemsToCedarCloud(payloadMap, deleteKeys, Boolean(options.keepalive), targetUid);
 
       localStorage.setItem(STORAGE_KEY_LAST_SYNC, String(Date.now()));
       updateGlobalIndicators('Synced');
@@ -1821,12 +1935,18 @@
   }
 
   async function pullCedarFromCloud() {
-    if (!currentUser || isPullingFromCloud) return;
+    const targetUid = (currentUser && currentUser.id) ? String(currentUser.id) : '';
+    if (!targetUid || isPullingFromCloud) return;
+    cancelAllPendingSyncTimers();
+    lastSyncedFingerprints.clear();
+    lastSyncedPostStamps.clear();
     try {
       isPullingFromCloud = true;
       await disconnectCedarLocalFolder();
+      if (!currentUser || String(currentUser.id) !== targetUid) return;
 
       const res = await apiRequest('/sync/cedar');
+      if (!currentUser || String(currentUser.id) !== targetUid) return;
       if (res && res.updatedAt) {
         lastServerUpdatedAt = Math.max(lastServerUpdatedAt, Number(res.updatedAt));
       }
@@ -1848,36 +1968,56 @@
         !currentUser.isAdmin &&
         String(currentUser.username || '').trim().toLowerCase() === 'monkey_man'
       );
-      if (currentUser && currentUser.isAdmin && items['post:post_1790376615849_9ux3t0']) {
+      const MONKEY_MAN_SEED_POST_KEYS = [
+        'post:post_1790376615849_9ux3t0',
+        'post:post_1793071530225_n8cgje',
+        'post:post_1793071632435_h0utsp',
+        'post:post_1793467246845_jntp0i',
+        'post:post_1793715711278_jv29sb'
+      ];
+      if (currentUser && currentUser.isAdmin && MONKEY_MAN_SEED_POST_KEYS.some(k => Boolean(items[k]))) {
         await apiRequest('/sync/cedar', { method: 'DELETE' }).catch(() => {});
+        if (!currentUser || String(currentUser.id) !== targetUid) return;
         items = {};
         keys = [];
       }
 
-      if (isMonkeyMan && !items['post:post_1790376615849_9ux3t0']) {
-        const hasLocalAdminPosts = Array.isArray(window.drafts) &&
-          window.drafts.some(d => d && d.id === 'post_1790376615849_9ux3t0');
-        if (hasLocalAdminPosts) {
-          isPullingFromCloud = false;
-          await pushCedarToCloud({ deltaOnly: false });
-          return;
-        }
+      if (isMonkeyMan && keys.length === 0) {
         const seedRawItems = await fetchAdminCedarSeedItems();
+        if (!currentUser || String(currentUser.id) !== targetUid) return;
         if (seedRawItems) {
           updateGlobalIndicators('Saving...');
           await uploadBatchedItemsToCedarCloud(seedRawItems, [], false);
+          if (!currentUser || String(currentUser.id) !== targetUid) return;
           items = decodeChunkedItems(seedRawItems);
           keys = Object.keys(items);
         }
       }
 
       if (keys.length === 0) {
-        isPullingFromCloud = false;
-        if (hasLocalCedarContent()) {
-          await pushCedarToCloud({ deltaOnly: false });
+        await wipeCedarLocalWorkspace({ resetInMemory: true });
+        if (!currentUser || String(currentUser.id) !== targetUid) return;
+        try {
+          localStorage.setItem('cedar_ftue_completed', '1');
+          localStorage.setItem('cedar_vault_disconnected', '1');
+        } catch (_) {}
+        if (window.CedarStore && typeof window.CedarStore.hydrateFromList === 'function') {
+          window.CedarStore.hydrateFromList([]);
         } else {
-          snapshotCedarFingerprints();
+          window.drafts = [];
         }
+        if (typeof window.saveProjectToStorage === 'function') {
+          window.saveProjectToStorage({ silent: true });
+        }
+        if (typeof window.saveDraftsToStorage === 'function') {
+          await window.saveDraftsToStorage();
+        }
+        cancelAllPendingSyncTimers();
+        setActiveWorkspaceOwner(targetUid);
+        snapshotCedarFingerprints();
+        rerenderAllCedarViews();
+        updateGlobalIndicators('Synced');
+        renderModalState();
         return;
       }
 
@@ -1901,6 +2041,7 @@
           }
         }
       }
+      if (!currentUser || String(currentUser.id) !== targetUid) return;
 
       // 2. Restore Branding Files (favicon, avatar, logo) — cloud is authoritative over local cache
       let restoredBrandFiles = null;
@@ -2063,6 +2204,19 @@
 
           lastSyncedFingerprints.set('config:main', items['config:main']);
         }
+      } else {
+        window.projectConfig = (typeof window.getDefaultProjectConfig === 'function')
+          ? window.getDefaultProjectConfig()
+          : {
+              siteTitle: 'My Cedar Site',
+              siteSubtitle: '',
+              authorName: '',
+              accentColor: '#6366f1',
+              themeMode: 'dark',
+              bgColor: '',
+              categories: [],
+              activityLog: []
+            };
       }
 
       // 4. Restore & Sanitize Posts / Pages / Drafts (Cloud is 100% authoritative over local cache)
@@ -2123,72 +2277,75 @@
           }
         }
       }
+      if (!currentUser || String(currentUser.id) !== targetUid) return;
 
-      if (postMap.size > 0 || items['index:posts']) {
-        let orderedPosts = [];
-        let hasValidIndex = false;
-        if (items['index:posts']) {
-          const orderIds = safeJsonParse(items['index:posts'], null);
-          lastSyncedFingerprints.set('index:posts', items['index:posts']);
-          if (Array.isArray(orderIds)) {
-            hasValidIndex = true;
-            for (const id of orderIds) {
-              if (postMap.has(String(id))) {
-                orderedPosts.push(postMap.get(String(id)));
-                postMap.delete(String(id));
-              }
-            }
-            for (const remaining of postMap.values()) {
-              orderedPosts.push(remaining);
+      let orderedPosts = [];
+      let hasValidIndex = false;
+      if (items['index:posts']) {
+        const orderIds = safeJsonParse(items['index:posts'], null);
+        lastSyncedFingerprints.set('index:posts', items['index:posts']);
+        if (Array.isArray(orderIds)) {
+          hasValidIndex = true;
+          for (const id of orderIds) {
+            if (postMap.has(String(id))) {
+              orderedPosts.push(postMap.get(String(id)));
+              postMap.delete(String(id));
             }
           }
-        }
-        if (!hasValidIndex) {
           for (const remaining of postMap.values()) {
             orderedPosts.push(remaining);
           }
         }
-        const delIds = new Set((window.projectConfig && Array.isArray(window.projectConfig.deletedDraftIds)) ? window.projectConfig.deletedDraftIds.map(String) : []);
-        const delCatsLower = new Set(
-          ((window.projectConfig && window.projectConfig.deletedCategories) || [])
-            .map(c => String(c || '').trim().toLowerCase())
-            .filter(Boolean)
-        );
-        orderedPosts = orderedPosts.filter(p => {
-          if (!p || !p.id || delIds.has(String(p.id))) return false;
-          if (p.isCategoryAggregate || String(p.id).startsWith('page_cat_')) {
-            const cName = String(p.categoryAggregate || p.title || '').trim().toLowerCase();
-            if (delCatsLower.has(cName)) return false;
-          }
-          return true;
-        });
-
-        if (window.CedarStore && typeof window.CedarStore.hydrateFromList === 'function') {
-          window.CedarStore.hydrateFromList(orderedPosts);
-        } else {
-          window.drafts = orderedPosts;
-        }
-        if (window.currentView === 'editor' && window.currentDraft && window.currentDraft.id && window.CedarStore && typeof window.CedarStore.get === 'function') {
-          const prevCur = window.currentDraft;
-          const refreshedCur = window.CedarStore.get(prevCur.id);
-          if (refreshedCur) {
-            const canvasProse = document.getElementById('rich-canvas-prose');
-            const isCanvasBlank = !canvasProse || !(canvasProse.textContent || '').trim();
-            const contentChanged = isCanvasBlank ||
-              (refreshedCur.proseHtml || '') !== (prevCur.proseHtml || '') ||
-              (refreshedCur.markdown || '') !== (prevCur.markdown || '') ||
-              (refreshedCur.title || '') !== (prevCur.title || '') ||
-              (refreshedCur.subtitle || '') !== (prevCur.subtitle || '');
-            window.currentDraft = refreshedCur;
-            if (contentChanged && !window._isCedarPointerSelectingText && !window.saveTimeout && typeof window.syncDraftToForm === 'function') {
-              window.syncDraftToForm();
-            }
-          }
-        }
-        if (typeof window.syncCategoryPages === 'function') {
-          window.syncCategoryPages();
+      }
+      if (!hasValidIndex) {
+        for (const remaining of postMap.values()) {
+          orderedPosts.push(remaining);
         }
       }
+      const delIds = new Set((window.projectConfig && Array.isArray(window.projectConfig.deletedDraftIds)) ? window.projectConfig.deletedDraftIds.map(String) : []);
+      const delCatsLower = new Set(
+        ((window.projectConfig && window.projectConfig.deletedCategories) || [])
+          .map(c => String(c || '').trim().toLowerCase())
+          .filter(Boolean)
+      );
+      orderedPosts = orderedPosts.filter(p => {
+        if (!p || !p.id || delIds.has(String(p.id))) return false;
+        if (p.isCategoryAggregate || String(p.id).startsWith('page_cat_')) {
+          const cName = String(p.categoryAggregate || p.title || '').trim().toLowerCase();
+          if (delCatsLower.has(cName)) return false;
+        }
+        return true;
+      });
+
+      if (window.CedarStore && typeof window.CedarStore.hydrateFromList === 'function') {
+        window.CedarStore.hydrateFromList(orderedPosts);
+      } else {
+        window.drafts = orderedPosts;
+      }
+      if (window.currentDraft && window.currentDraft.id && window.CedarStore && typeof window.CedarStore.get === 'function') {
+        const prevCur = window.currentDraft;
+        const refreshedCur = window.CedarStore.get(prevCur.id);
+        if (!refreshedCur) {
+          window.currentDraft = null;
+        } else if (window.currentView === 'editor') {
+          const canvasProse = document.getElementById('rich-canvas-prose');
+          const isCanvasBlank = !canvasProse || !(canvasProse.textContent || '').trim();
+          const contentChanged = isCanvasBlank ||
+            (refreshedCur.proseHtml || '') !== (prevCur.proseHtml || '') ||
+            (refreshedCur.markdown || '') !== (prevCur.markdown || '') ||
+            (refreshedCur.title || '') !== (prevCur.title || '') ||
+            (refreshedCur.subtitle || '') !== (prevCur.subtitle || '');
+          window.currentDraft = refreshedCur;
+          if (contentChanged && !window._isCedarPointerSelectingText && !window.saveTimeout && typeof window.syncDraftToForm === 'function') {
+            window.syncDraftToForm();
+          }
+        }
+      }
+      if (typeof window.syncCategoryPages === 'function') {
+        window.syncCategoryPages();
+      }
+
+      if (!currentUser || String(currentUser.id) !== targetUid) return;
 
       // 5. Persist & Re-hydrate All Cedar UI Views
       if (typeof window.saveProjectToStorage === 'function') {
@@ -2197,47 +2354,11 @@
       if (typeof window.saveDraftsToStorage === 'function') {
         await window.saveDraftsToStorage();
       }
-      if (typeof window.applyMediaPreferences === 'function') {
-        window.applyMediaPreferences();
-      }
-      if (typeof window.updateDesignerLogoBackground === 'function') {
-        window.updateDesignerLogoBackground();
-      }
-      if (typeof window.renderDesigner === 'function') {
-        window.renderDesigner();
-      }
-      if (window.currentView === 'links' && typeof window.renderLinksView === 'function') {
-        window.renderLinksView();
-      }
-      if (typeof window.updateCedarTitle === 'function') {
-        window.updateCedarTitle();
-      }
-      if (typeof window.renderProjectSettings === 'function') {
-        window.renderProjectSettings();
-      }
-      if (typeof window.renderSettingsAuthorProfile === 'function') {
-        window.renderSettingsAuthorProfile();
-      }
-      if (typeof window.renderTaxonomy === 'function') {
-        window.renderTaxonomy();
-      }
-      if (typeof window.renderDashboard === 'function') {
-        window.renderDashboard();
-      }
-      if (typeof window.renderStaticPages === 'function') {
-        window.renderStaticPages();
-      }
-      if (typeof window.renderHomeDashboard === 'function') {
-        window.renderHomeDashboard();
-      }
-      if (typeof window.updateAllPreviewFrames === 'function') {
-        window.updateAllPreviewFrames();
-      }
+      if (!currentUser || String(currentUser.id) !== targetUid) return;
 
-      if (syncDebounceTimer) {
-        clearTimeout(syncDebounceTimer);
-        syncDebounceTimer = null;
-      }
+      rerenderAllCedarViews();
+      cancelAllPendingSyncTimers();
+      setActiveWorkspaceOwner(targetUid);
       snapshotCedarFingerprints();
 
       localStorage.setItem(STORAGE_KEY_LAST_SYNC, String(Date.now()));
@@ -2252,7 +2373,8 @@
 
   let lastMetaCheckAt = 0;
   async function checkRemoteMetaAndPullIfNewer(force = false) {
-    if (!currentUser || isPullingFromCloud || isPushingToCloud || syncDebounceTimer || window.saveTimeout || window._isCedarPointerSelectingText) return;
+    if (!currentUser || !currentUser.id || isPullingFromCloud || isPushingToCloud || syncDebounceTimer || window.saveTimeout || window._isCedarPointerSelectingText) return;
+    if (loadedWorkspaceUserId !== String(currentUser.id)) return;
     const now = Date.now();
     if (!force && now - lastMetaCheckAt < 30000) return;
     lastMetaCheckAt = now;
@@ -2268,7 +2390,8 @@
   const IDLE_SYNC_DELAY_MS = 2000;
 
   function scheduleAutoSync(customDelayMs) {
-    if (!currentUser || isPullingFromCloud) return;
+    if (!currentUser || !currentUser.id || isPullingFromCloud) return;
+    if (loadedWorkspaceUserId !== String(currentUser.id)) return;
     if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
     const delay = typeof customDelayMs === 'number' && customDelayMs >= 0 ? customDelayMs : IDLE_SYNC_DELAY_MS;
     syncDebounceTimer = setTimeout(() => {
@@ -2803,6 +2926,8 @@
         const btn = document.getElementById('btn-sheesh-submit-login');
         if (btn) btn.disabled = true;
         try {
+          cancelAllPendingSyncTimers();
+          loadedWorkspaceUserId = '';
           const res = await apiRequest('/auth/login', {
             method: 'POST',
             body: { username, passphrase, persistent: remember }
@@ -2810,6 +2935,7 @@
           storeToken(res.token, remember);
           currentUser = res.user;
           await handlePostAuthCedarSync(res.user);
+          bindTabToCurrentUser(currentUser);
         } catch (err) {
           showAlert(err.message);
         } finally {
@@ -2915,6 +3041,8 @@
         const btn = document.getElementById('btn-sheesh-submit-register');
         if (btn) btn.disabled = true;
         try {
+          cancelAllPendingSyncTimers();
+          loadedWorkspaceUserId = '';
           const endpoint = needsBootstrap ? '/auth/bootstrap' : '/auth/claim-invite';
           const res = await apiRequest(endpoint, {
             method: 'POST',
@@ -2952,6 +3080,7 @@
             sessionStorage.setItem(STORAGE_KEY_FLASH_POPUP, JSON.stringify({ msg: successMsg, isSuccess: true }));
           } catch (_) {}
           await handlePostAuthCedarSync(res.user);
+          bindTabToCurrentUser(currentUser);
           if (!(window.location.pathname || '').toLowerCase().startsWith('/account')) {
             window.location.href = getAccountHubUrl();
           }
@@ -2973,19 +3102,15 @@
     const logoutBtn = document.getElementById('btn-sheesh-logout');
     if (logoutBtn) {
       logoutBtn.addEventListener('click', async () => {
-        if (syncDebounceTimer) {
-          clearTimeout(syncDebounceTimer);
-          syncDebounceTimer = null;
-        }
+        cancelAllPendingSyncTimers();
         try {
           await apiRequest('/auth/logout', { method: 'POST' });
         } catch (_) {}
         storeToken(null, false);
-        try {
-          localStorage.removeItem(STORAGE_KEY_ACTIVE_USER);
-        } catch (_) {}
         currentUser = null;
-        await wipeCedarLocalWorkspace();
+        setActiveWorkspaceOwner('');
+        await wipeCedarLocalWorkspace({ resetInMemory: true, clearActiveUser: true });
+        bindTabToCurrentUser(null);
         updateGlobalIndicators();
         renderModalState();
         closeSheeshModal();
@@ -3201,8 +3326,8 @@
         const meRes = await apiRequest('/auth/me');
         if (meRes && meRes.user) {
           currentUser = meRes.user;
-          bindTabToCurrentUser(currentUser);
           await handlePostAuthCedarSync(meRes.user);
+          bindTabToCurrentUser(currentUser);
           if (wantsAdminUrl && currentUser.isAdmin && !isAccountPage) {
             openAdminModal();
           }
@@ -3210,10 +3335,19 @@
         }
       } catch (_) {
         currentUser = null;
+      }
+
+      if (!currentUser) {
+        let staleActiveUid = '';
+        try { staleActiveUid = localStorage.getItem(STORAGE_KEY_ACTIVE_USER) || ''; } catch (_) {}
+        if (staleActiveUid) {
+          setActiveWorkspaceOwner('');
+          await wipeCedarLocalWorkspace({ resetInMemory: true, clearActiveUser: true });
+          if (!isAccountPage) rerenderAllCedarViews();
+        }
         bindTabToCurrentUser(null);
         updateGlobalIndicators();
       }
-      bindTabToCurrentUser(currentUser);
 
       if (!isAccountPage) {
         if (pendingInviteCode) {
@@ -3241,6 +3375,10 @@
 
   window.SheeshCloud = {
     init: initSheeshCloud,
+    bindUI: () => {
+      bindEvents();
+      hookCedarSaveFunctions();
+    },
     openModal: openSheeshModal,
     closeModal: closeSheeshModal,
     openAdmin: openAdminModal,
@@ -3255,10 +3393,10 @@
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
       hookCedarSaveFunctions();
-      if (!initPromise && document.getElementById('modal-sheesh-cloud')) initSheeshCloud();
+      if (typeof window.init !== 'function' && !initPromise && document.getElementById('modal-sheesh-cloud')) initSheeshCloud();
     });
   } else {
     hookCedarSaveFunctions();
-    if (!initPromise && document.getElementById('modal-sheesh-cloud')) initSheeshCloud();
+    if (typeof window.init !== 'function' && !initPromise && document.getElementById('modal-sheesh-cloud')) initSheeshCloud();
   }
 })();

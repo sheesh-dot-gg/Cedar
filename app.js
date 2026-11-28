@@ -47,7 +47,7 @@
       typeof location !== 'undefined' &&
       (location.hostname === 'localhost' || location.hostname === '127.0.0.1' || location.hostname.endsWith('.local'))
     );
-    let staticVersion = '6.8.10';
+    let staticVersion = '6.8.11';
     try {
       const compareSemver = (a, b) => {
         const pa = String(a || '').split('.').map(n => parseInt(n, 10) || 0);
@@ -113,8 +113,8 @@
 
     // Step 0: Load HTML Component Partials into DOM
     await loadHTMLPartials();
-    if (window.SheeshCloud && typeof window.SheeshCloud.init === 'function') {
-      try { window.SheeshCloud.init(); } catch (_) {}
+    if (window.SheeshCloud && typeof window.SheeshCloud.bindUI === 'function') {
+      try { window.SheeshCloud.bindUI(); } catch (_) {}
     }
 
     // Apply active theme immediately to newly injected DOM partials (without overwriting storage before Vault hydration)
@@ -141,7 +141,7 @@
       try {
         if (window.SheeshCloud && typeof window.SheeshCloud.getUser === 'function' && window.SheeshCloud.getUser()) return true;
         if (window.SheeshCloud && typeof window.SheeshCloud.hasPendingCloudIntent === 'function' && window.SheeshCloud.hasPendingCloudIntent()) return true;
-        if (localStorage.getItem('sheesh_auth_token') || sessionStorage.getItem('sheesh_auth_token_session')) return true;
+        if (localStorage.getItem('sheesh_auth_token') || sessionStorage.getItem('sheesh_auth_token_session') || localStorage.getItem('sheesh_active_user_id')) return true;
       } catch (e) {}
       return false;
     })();

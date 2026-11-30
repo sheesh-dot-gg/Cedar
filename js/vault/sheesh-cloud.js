@@ -311,6 +311,7 @@
     safeCall(window.renderSettingsAuthorProfile);
     safeCall(window.renderTaxonomy);
     safeCall(window.renderDashboard);
+    safeCall(window.renderDerivedMediaLibrary);
     safeCall(window.renderStaticPages);
     safeCall(window.renderHomeDashboard);
     safeCall(window.updateAllPreviewFrames);
@@ -1866,6 +1867,9 @@
   function computeFastPostStamp(post) {
     if (!post || typeof post !== 'object') return '';
     const imgCount = Array.isArray(post.images) ? post.images.length : 0;
+    const imgDataCount = Array.isArray(post.images)
+      ? post.images.filter(im => im && typeof im.dataUrl === 'string' && im.dataUrl.startsWith('data:')).length
+      : 0;
     const catStr = Array.isArray(post.categories) ? post.categories.join(',') : '';
     const linksStamp = post.linksData ? JSON.stringify(post.linksData).length : 0;
     return [
@@ -1887,8 +1891,23 @@
       (post.customHtml || '').length,
       (post.coverImage || '').length,
       imgCount,
+      imgDataCount,
       linksStamp
     ].join('|');
+  }
+
+  async function readBlobAsDataUrl(blob) {
+    if (!(blob instanceof Blob) || blob.size === 0 || typeof FileReader === 'undefined') return '';
+    try {
+      return await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => resolve('');
+        reader.readAsDataURL(blob);
+      });
+    } catch (_) {
+      return '';
+    }
   }
 
   function snapshotCedarFingerprints() {
@@ -2012,8 +2031,9 @@
           postCopy.authorAvatar = '__useProjectAuthorAvatar__';
         }
         if (Array.isArray(postCopy.images)) {
-          postCopy.images.forEach(im => {
-            if (!im || typeof im !== 'object') return;
+          for (const im of postCopy.images) {
+            if (!im || typeof im !== 'object') continue;
+            const origBlob = im.blob;
             delete im.blob;
             delete im.objectUrl;
             if (!im.dataUrl && im.src && String(im.src).startsWith('data:')) {
@@ -2029,10 +2049,38 @@
                 im.dataUrl = regData;
               }
             }
+            if (!im.dataUrl && origBlob instanceof Blob) {
+              const bData = await readBlobAsDataUrl(origBlob);
+              if (bData && bData.startsWith('data:') && bData.length < MAX_MEDIA_CHARS) {
+                im.dataUrl = bData;
+              }
+            }
+            if (!im.dataUrl && im.filename) {
+              const cleanFn = String(im.filename).split('/').pop().split('\\').pop().split('?')[0];
+              if (cleanFn) {
+                let recoveredBlob = null;
+                try {
+                  if (window.CedarVirtualStorage && typeof window.CedarVirtualStorage.readBlob === 'function') {
+                    recoveredBlob = await window.CedarVirtualStorage.readBlob(`blog/images/${cleanFn}`).catch(() => null);
+                    if (!recoveredBlob) recoveredBlob = await window.CedarVirtualStorage.readBlob(`media/${cleanFn}`).catch(() => null);
+                  }
+                } catch (_) {}
+                if (!recoveredBlob && typeof window.resolveMediaBlob === 'function') {
+                  recoveredBlob = await window.resolveMediaBlob(cleanFn, im).catch(() => null);
+                }
+                if (recoveredBlob instanceof Blob && recoveredBlob.size > 0) {
+                  const bData = await readBlobAsDataUrl(recoveredBlob);
+                  if (bData && bData.startsWith('data:') && bData.length < MAX_MEDIA_CHARS) {
+                    im.dataUrl = bData;
+                    setImageRegistryValue(`/blog/images/${cleanFn}`, bData);
+                  }
+                }
+              }
+            }
             if (im.src && im.dataUrl && im.src === im.dataUrl) {
               delete im.src;
             }
-          });
+          }
         }
 
         const postJson = JSON.stringify(postCopy);
@@ -2135,6 +2183,76 @@
       } catch (_) {}
     }
     return null;
+  }
+
+  let isHealingCloudImages = false;
+  async function healMissingCloudPostImages(expectedUserId) {
+    if (isHealingCloudImages || !expectedUserId) return;
+    if (!currentUser || String(currentUser.id) !== expectedUserId || loadedWorkspaceUserId !== expectedUserId) return;
+    if (typeof window.resolveMediaBlob !== 'function') return;
+
+    const draftsArr = Array.isArray(window.drafts) ? window.drafts : [];
+    const missingItems = [];
+    const seenNames = new Set();
+
+    for (const post of draftsArr) {
+      if (!post || !Array.isArray(post.images)) continue;
+      for (const im of post.images) {
+        if (!im || typeof im !== 'object' || !im.filename) continue;
+        const hasData = Boolean(
+          (typeof im.dataUrl === 'string' && im.dataUrl.startsWith('data:')) ||
+          (typeof im.src === 'string' && im.src.startsWith('data:'))
+        );
+        if (hasData) continue;
+        const cleanFn = String(im.filename).split('/').pop().split('\\').pop().split('?')[0];
+        if (!cleanFn) continue;
+        const key = cleanFn.toLowerCase();
+        if (!seenNames.has(key)) {
+          seenNames.add(key);
+          missingItems.push({ cleanFn, im, post });
+        }
+      }
+    }
+
+    if (missingItems.length === 0) return;
+    isHealingCloudImages = true;
+    let recoveredCount = 0;
+
+    try {
+      let nextIdx = 0;
+      const workerCount = Math.min(4, missingItems.length);
+      await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (nextIdx < missingItems.length) {
+          if (!currentUser || String(currentUser.id) !== expectedUserId || loadedWorkspaceUserId !== expectedUserId) return;
+          const item = missingItems[nextIdx++];
+          try {
+            const blob = await window.resolveMediaBlob(item.cleanFn, item.im);
+            if (blob instanceof Blob && blob.size > 0) {
+              recoveredCount++;
+            }
+          } catch (_) {}
+        }
+      }));
+
+      if (recoveredCount > 0 && currentUser && String(currentUser.id) === expectedUserId && loadedWorkspaceUserId === expectedUserId) {
+        if (typeof window.renderDerivedMediaLibrary === 'function') {
+          try { window.renderDerivedMediaLibrary(); } catch (_) {}
+        }
+        if (window.currentView === 'editor' && typeof window.hydrateCanvasImages === 'function') {
+          try {
+            const canvasProse = document.getElementById('rich-canvas-prose');
+            if (canvasProse) window.hydrateCanvasImages(canvasProse, window.currentDraft);
+          } catch (_) {}
+        }
+        if (typeof window.updateAllPreviewFrames === 'function') {
+          try { window.updateAllPreviewFrames(); } catch (_) {}
+        }
+        // Persist the healed dataUrls back into Sheesh Cloud so future logins are instant
+        await pushCedarToCloud({ deltaOnly: true });
+      }
+    } finally {
+      isHealingCloudImages = false;
+    }
   }
 
   async function pullCedarFromCloud() {
@@ -2567,6 +2685,9 @@
       cancelAllPendingSyncTimers();
       setActiveWorkspaceOwner(targetUid);
       snapshotCedarFingerprints();
+
+      // Background self-heal: recover any older post images that were stored in cloud without dataUrl
+      healMissingCloudPostImages(targetUid).catch(() => {});
 
       localStorage.setItem(STORAGE_KEY_LAST_SYNC, String(Date.now()));
       updateGlobalIndicators('Synced');

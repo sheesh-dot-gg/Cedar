@@ -1122,6 +1122,38 @@
             }
           }
         } catch (e) {}
+        // 3. Fallback: ask opener/parent Cedar Studio resolveMediaBlob or fetch from published site domain
+        try {
+          const srcWin = (window.parent && window.parent !== window)
+            ? window.parent
+            : (window.opener && !window.opener.closed ? window.opener : null);
+          const resolver = (typeof window.resolveMediaBlob === 'function')
+            ? window.resolveMediaBlob
+            : (srcWin && typeof srcWin.resolveMediaBlob === 'function' ? srcWin.resolveMediaBlob : null);
+          if (resolver) {
+            const b = await resolver(cleanName, { filename: cleanName, src: rawNameOrSrc }).catch(() => null);
+            if (b && applyBlobOrData(b)) return;
+          }
+        } catch (e) {}
+
+        try {
+          if (typeof fetch === 'function' && typeof window.resolveAutoDetectedSiteBaseUrl === 'function') {
+            const cfg = (typeof getConfig === 'function' ? getConfig() : null) || window.projectConfig || {};
+            const siteBase = String(window.resolveAutoDetectedSiteBaseUrl(cfg) || '').trim().replace(/\/+$/, '');
+            if (siteBase && /^https?:\/\//i.test(siteBase) && !/^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|cedar\.sheesh\.gg|cedar\.pub|www\.cedar\.pub)(?::\d+)?(?:\/|$)/i.test(siteBase)) {
+              const originBase = siteBase.replace(/\/blog$/i, '');
+              const res = await fetch(`${originBase}/blog/images/${encodeURIComponent(cleanName)}`, { mode: 'cors' });
+              if (res && res.ok) {
+                const b = await res.blob();
+                const bt = String((b && b.type) || '').toLowerCase();
+                if (b && b.size > 0 && !bt.includes('text/html') && !bt.includes('application/json')) {
+                  applyBlobOrData(b);
+                  return;
+                }
+              }
+            }
+          }
+        } catch (e) {}
       }
       window.hydratePreviewImageFromStorage = hydratePreviewImageFromStorage;
       window.CedarPreview.hydratePreviewImageFromStorage = hydratePreviewImageFromStorage;

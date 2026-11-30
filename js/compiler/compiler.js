@@ -5415,6 +5415,15 @@ ${socialMeta.metaLines}
         }
       }
     }
+    if (fname && typeof window !== 'undefined' && typeof window.resolveMediaBlob === 'function') {
+      try {
+        const resolved = await window.resolveMediaBlob(fname, img).catch(() => null);
+        if (resolved instanceof Blob && resolved.size > 0 && !isInvalidBlobType(resolved.type)) {
+          img.blob = resolved;
+          return resolved;
+        }
+      } catch (e) {}
+    }
     if (typeof fetch === 'function') {
       const fetchTarget = img.relativePath || (folder && fname ? `/${folder}/${fname}` : (fname ? `/blog/images/${fname}` : ''));
       if (fetchTarget && !fetchTarget.startsWith('blob:') && !fetchTarget.startsWith('data:')) {

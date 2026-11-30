@@ -534,6 +534,104 @@
     });
   }
 
+  const _remoteMediaFetchInFlight = new Map();
+  const _remoteMediaMissCache = new Map();
+  const REMOTE_MEDIA_MISS_TTL_MS = 60 * 1000;
+
+  function buildRemoteMediaCandidateUrls(cleanName, imgObj, slugsToCheck) {
+    const urls = [];
+    const seen = new Set();
+    const addUrl = (u) => {
+      if (!u || typeof u !== 'string') return;
+      const trimmed = u.trim();
+      if (!/^https?:\/\//i.test(trimmed) || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      urls.push(trimmed);
+    };
+
+    const cfg = (typeof window !== 'undefined' && window.projectConfig)
+      || (typeof projectConfig !== 'undefined' ? projectConfig : {})
+      || {};
+    const encodedName = encodeURIComponent(cleanName);
+
+    let rawSiteBase = '';
+    try {
+      if (typeof window !== 'undefined' && typeof window.resolveAutoDetectedSiteBaseUrl === 'function') {
+        rawSiteBase = String(window.resolveAutoDetectedSiteBaseUrl(cfg) || '').trim();
+      }
+    } catch (_) {}
+
+    const isStudioOrLocalUrl = (u) => {
+      try {
+        const parsed = new URL(u);
+        const h = String(parsed.hostname || '').toLowerCase();
+        return (
+          h === 'localhost' ||
+          h === '127.0.0.1' ||
+          h === '0.0.0.0' ||
+          h === '[::1]' ||
+          h === 'cedar.sheesh.gg' ||
+          h === 'cedar.pub' ||
+          h === 'www.cedar.pub'
+        );
+      } catch (_) {
+        return true;
+      }
+    };
+
+    if (rawSiteBase && /^https?:\/\//i.test(rawSiteBase) && !isStudioOrLocalUrl(rawSiteBase)) {
+      const cleanSiteBase = rawSiteBase.replace(/\/+$/, '');
+      const originBase = cleanSiteBase.replace(/\/blog$/i, '');
+      addUrl(`${originBase}/blog/images/${encodedName}`);
+      if (cleanSiteBase !== originBase) {
+        addUrl(`${cleanSiteBase}/images/${encodedName}`);
+      }
+      if (slugsToCheck && typeof slugsToCheck.forEach === 'function') {
+        slugsToCheck.forEach(ps => {
+          if (ps) addUrl(`${originBase}/blog/published/${encodeURIComponent(ps)}/${encodedName}`);
+        });
+      }
+    }
+
+    const isSheeshHostOrSite = (
+      (typeof window !== 'undefined' && window.location && String(window.location.hostname || '').toLowerCase() === 'cedar.sheesh.gg') ||
+      String(cfg.name || '').trim().toUpperCase().startsWith('SHEESH')
+    );
+    if (isSheeshHostOrSite) {
+      addUrl(`https://sheesh.gg/blog/images/${encodedName}`);
+      if (slugsToCheck && typeof slugsToCheck.forEach === 'function') {
+        slugsToCheck.forEach(ps => {
+          if (ps) addUrl(`https://sheesh.gg/blog/published/${encodeURIComponent(ps)}/${encodedName}`);
+        });
+      }
+    }
+
+    if (imgObj && typeof imgObj === 'object') {
+      const rawSrc = String(imgObj.src || imgObj.url || '').trim();
+      if (/^https?:\/\//i.test(rawSrc) && !isStudioOrLocalUrl(rawSrc)) {
+        addUrl(rawSrc);
+      }
+    }
+
+    try {
+      const ghRepo = String(
+        cfg.githubRepo ||
+        (typeof localStorage !== 'undefined' ? (localStorage.getItem('cedar_github_repo') || '') : '')
+      ).trim();
+      const ghBranch = String(
+        cfg.githubBranch ||
+        (typeof localStorage !== 'undefined' ? (localStorage.getItem('cedar_github_branch') || '') : '') ||
+        'main'
+      ).trim() || 'main';
+      const repoMatch = ghRepo.match(/^([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+?)(?:\.git)?$/);
+      if (repoMatch) {
+        addUrl(`https://raw.githubusercontent.com/${repoMatch[1]}/${repoMatch[2]}/${encodeURIComponent(ghBranch)}/blog/images/${encodedName}`);
+      }
+    } catch (_) {}
+
+    return urls;
+  }
+
   async function resolveMediaBlob(filename, imgObj) {
     if (!filename) return null;
     const cleanName = String(filename).split('/').pop().split('\\').pop().split('?')[0];
@@ -692,6 +790,118 @@
             if (b && b.size > 0) return b;
           }
         } catch (e) {}
+      }
+    }
+
+    // 5. Fallback: fetch published media from live site domain or GitHub repo & self-heal local cache
+    if (typeof fetch === 'function') {
+      const missedAt = _remoteMediaMissCache.get(cleanLower);
+      if (!missedAt || (Date.now() - missedAt) >= REMOTE_MEDIA_MISS_TTL_MS) {
+        if (_remoteMediaFetchInFlight.has(cleanLower)) {
+          try {
+            return await _remoteMediaFetchInFlight.get(cleanLower);
+          } catch (_) {
+            return null;
+          }
+        }
+
+        const remotePromise = (async () => {
+          const candidateUrls = buildRemoteMediaCandidateUrls(cleanName, imgObj, slugsToCheck);
+          for (const url of candidateUrls) {
+            try {
+              const res = await fetch(url, { mode: 'cors' });
+              if (!res || !res.ok) continue;
+              const b = await res.blob();
+              const bType = String((b && b.type) || '').toLowerCase();
+              if (!b || b.size === 0 || bType.includes('text/html') || bType.includes('application/json')) {
+                continue;
+              }
+
+              // Self-heal Virtual Vault
+              try {
+                const vStore = window.CedarVirtualStorage || window.OutpostVirtualStorage;
+                if (vStore && typeof vStore.writeBlob === 'function') {
+                  await vStore.writeBlob(`blog/images/${cleanName}`, b);
+                }
+              } catch (_) {}
+
+              // Convert to dataUrl when FileReader is available so cloud sync & exports can reuse it
+              let dataUrl = '';
+              try {
+                if (typeof FileReader !== 'undefined') {
+                  dataUrl = await new Promise((resolve) => {
+                    const reader = new FileReader();
+                    reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+                    reader.onerror = () => resolve('');
+                    reader.readAsDataURL(b);
+                  });
+                }
+              } catch (_) {}
+              const objUrl = (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function')
+                ? URL.createObjectURL(b)
+                : '';
+              const usableSrc = dataUrl || objUrl;
+
+              // Update window.imageRegistry
+              if (typeof window !== 'undefined') {
+                if (!window.imageRegistry) window.imageRegistry = new Map();
+                const regEntry = {
+                  filename: cleanName,
+                  relativePath: (imgObj && imgObj.relativePath) || `/blog/images/${cleanName}`,
+                  blob: b,
+                  objectUrl: objUrl || usableSrc,
+                  dataUrl: dataUrl || '',
+                  src: usableSrc || `/blog/images/${cleanName}`
+                };
+                if (typeof window.imageRegistry.set === 'function') {
+                  window.imageRegistry.set(cleanName, regEntry);
+                  window.imageRegistry.set(cleanLower, regEntry);
+                  window.imageRegistry.set(`blog/images/${cleanName}`, regEntry);
+                  window.imageRegistry.set(`/blog/images/${cleanName}`, regEntry);
+                  if (imgObj && imgObj.relativePath) {
+                    window.imageRegistry.set(imgObj.relativePath, regEntry);
+                  }
+                }
+              }
+
+              // Attach recovered dataUrl & blob onto matching in-memory drafts and mediaLibrary
+              const patchEntry = (im) => {
+                if (!im || typeof im !== 'object') return;
+                const imFn = String(im.filename || im.relativePath || im.src || '').split('/').pop().split('\\').pop().split('?')[0].toLowerCase();
+                if (imFn !== cleanLower) return;
+                if (!(im.blob instanceof Blob)) im.blob = b;
+                if (!im.objectUrl && objUrl) im.objectUrl = objUrl;
+                if ((!im.dataUrl || !String(im.dataUrl).startsWith('data:')) && dataUrl) im.dataUrl = dataUrl;
+                if ((!im.src || (!String(im.src).startsWith('data:') && !String(im.src).startsWith('blob:'))) && usableSrc) {
+                  im.src = usableSrc;
+                }
+              };
+              for (const d of allDrafts) {
+                if (d && Array.isArray(d.images)) {
+                  d.images.forEach(patchEntry);
+                }
+              }
+              if (typeof window !== 'undefined' && window.projectConfig && Array.isArray(window.projectConfig.mediaLibrary)) {
+                window.projectConfig.mediaLibrary.forEach(patchEntry);
+              }
+              if (imgObj && typeof imgObj === 'object') {
+                patchEntry(imgObj);
+              }
+
+              _remoteMediaMissCache.delete(cleanLower);
+              return b;
+            } catch (_) {}
+          }
+          _remoteMediaMissCache.set(cleanLower, Date.now());
+          return null;
+        })();
+
+        _remoteMediaFetchInFlight.set(cleanLower, remotePromise);
+        try {
+          return await remotePromise;
+        } finally {
+          _remoteMediaFetchInFlight.delete(cleanLower);
+        }
       }
     }
 
@@ -887,7 +1097,11 @@
     `;
 
     const isBuiltInStaticAsset = /^(?:\/)?(?:logo\.(?:png|svg)|icon\.(?:png|ico)|images\/(?:Lamp\.png|sunflower-showcase\.jpg))$/i.test(String(src || '').trim());
+    const isStudioBrokenHttp = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|cedar\.sheesh\.gg|cedar\.pub|www\.cedar\.pub)(?::\d+)?\//i.test(String(src || '').trim());
+    let hydrationStarted = false;
     const hydrateThumbFromVault = () => {
+      if (hydrationStarted) return;
+      hydrationStarted = true;
       resolveMediaBlob(img.filename, img).then(blob => {
         if (blob) {
           img.blob = blob;
@@ -906,12 +1120,15 @@
     };
 
     // Asynchronously resolve blob from Virtual Vault / SheeshVault if not already a data: or blob: URL
-    if (!src || (!src.startsWith('data:') && !src.startsWith('blob:') && !src.startsWith('http') && !isBuiltInStaticAsset)) {
+    if (!src || isStudioBrokenHttp || (!src.startsWith('data:') && !src.startsWith('blob:') && !src.startsWith('http') && !isBuiltInStaticAsset)) {
       hydrateThumbFromVault();
     } else {
       const thumbImg = item.querySelector('.media-masonry-img');
       if (thumbImg) {
         thumbImg.addEventListener('error', () => hydrateThumbFromVault(), { once: true });
+        if (thumbImg.complete && thumbImg.naturalWidth === 0) {
+          hydrateThumbFromVault();
+        }
       }
     }
 
@@ -1249,6 +1466,15 @@
     const searchVal = (document.getElementById('media-search-input')?.value || '').toLowerCase().trim();
     if (!grid) return;
 
+    let paginationEl = document.getElementById('media-pagination-bar');
+    if (!paginationEl && grid.parentNode) {
+      paginationEl = document.createElement('div');
+      paginationEl.id = 'media-pagination-bar';
+      paginationEl.className = 'media-pagination-bar';
+      paginationEl.style.display = 'none';
+      grid.insertAdjacentElement('afterend', paginationEl);
+    }
+
     let images = getAllUniqueImages();
 
     // Apply category filter
@@ -1278,6 +1504,10 @@
     }
 
     if (images.length === 0) {
+      if (paginationEl) {
+        paginationEl.innerHTML = '';
+        paginationEl.style.display = 'none';
+      }
       if (searchVal) {
         grid.innerHTML = '<p class="empty-hint" style="column-span: all; text-align: center; padding: 3rem 1.5rem; color: var(--text-muted, #71717a); margin: 0;">No images match your search.</p>';
       } else if (activeFilter === 'site') {
@@ -1332,17 +1562,15 @@
       grid.appendChild(createMediaMasonryDOM(img));
     });
 
-    if (totalPages > 1) {
-      const pagination = document.createElement('div');
-      pagination.className = 'media-pagination-bar';
-      pagination.style.cssText = 'width: 100%; margin-top: 1.5rem; display: flex; justify-content: center; align-items: center; gap: 1rem;';
-      pagination.innerHTML = `
+    if (totalPages > 1 && paginationEl) {
+      paginationEl.style.display = 'flex';
+      paginationEl.innerHTML = `
         <button type="button" class="btn-pagination-prev" ${currentPage <= 1 ? 'disabled style="opacity: 0.4; cursor: not-allowed;"' : ''}>&larr; Prev</button>
         <span class="pagination-page-label">Page ${currentPage} of ${totalPages}</span>
         <button type="button" class="btn-pagination-next" ${currentPage >= totalPages ? 'disabled style="opacity: 0.4; cursor: not-allowed;"' : ''}>Next Page &rarr;</button>
       `;
 
-      pagination.querySelector('.btn-pagination-prev')?.addEventListener('click', (e) => {
+      paginationEl.querySelector('.btn-pagination-prev')?.addEventListener('click', (e) => {
         e.stopPropagation();
         if (currentPage > 1) {
           window._mediaCurrentPage = currentPage - 1;
@@ -1351,7 +1579,7 @@
         }
       });
 
-      pagination.querySelector('.btn-pagination-next')?.addEventListener('click', (e) => {
+      paginationEl.querySelector('.btn-pagination-next')?.addEventListener('click', (e) => {
         e.stopPropagation();
         if (currentPage < totalPages) {
           window._mediaCurrentPage = currentPage + 1;
@@ -1359,8 +1587,9 @@
           grid.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
       });
-
-      grid.appendChild(pagination);
+    } else if (paginationEl) {
+      paginationEl.innerHTML = '';
+      paginationEl.style.display = 'none';
     }
   }
 

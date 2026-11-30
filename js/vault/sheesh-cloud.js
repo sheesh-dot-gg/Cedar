@@ -316,6 +316,15 @@
     safeCall(window.updateAllPreviewFrames);
   }
 
+  function isSheeshCookieDomain() {
+    try {
+      const host = (window.location.hostname || '').toLowerCase();
+      return window.location.protocol === 'https:' && (host === 'sheesh.gg' || host.endsWith('.sheesh.gg'));
+    } catch (_) {
+      return false;
+    }
+  }
+
   function cleanupLegacyCrossTabState() {
     try {
       const secureAttr = window.location.protocol === 'https:' ? '; Secure' : '';
@@ -323,6 +332,10 @@
         document.cookie = `${name}=; Path=/; Max-Age=0; SameSite=Lax${secureAttr}`;
         document.cookie = `${name}=; Path=/; Domain=.sheesh.gg; Max-Age=0; SameSite=Lax${secureAttr}`;
       });
+      if (isSheeshCookieDomain()) {
+        localStorage.removeItem(STORAGE_KEY_TOKEN_PERSIST);
+        sessionStorage.removeItem(STORAGE_KEY_TOKEN_SESSION);
+      }
       if (localStorage.getItem(STORAGE_KEY_ACTIVE_USER) === 'logged_out') {
         localStorage.removeItem(STORAGE_KEY_ACTIVE_USER);
       }
@@ -343,6 +356,7 @@
   }
 
   function getStoredToken() {
+    if (isSheeshCookieDomain()) return null;
     try {
       const sessionTok = sessionStorage.getItem(STORAGE_KEY_TOKEN_SESSION);
       if (sessionTok) {
@@ -363,7 +377,7 @@
     try {
       sessionStorage.removeItem(STORAGE_KEY_TOKEN_SESSION);
       localStorage.removeItem(STORAGE_KEY_TOKEN_PERSIST);
-      if (!token) return;
+      if (!token || isSheeshCookieDomain()) return;
       if (persistent) {
         localStorage.setItem(STORAGE_KEY_TOKEN_PERSIST, token);
       } else {
@@ -396,8 +410,9 @@
     if (!hasInitializedTabSession || isVerifyingFocusSession) return;
     if (pendingInviteCode || needsBootstrap) return;
     const now = Date.now();
-    if (!force && now - lastFocusCheckAt < 60000) return;
-    if (!force && !currentUser && !getStoredToken()) return;
+    const minIntervalMs = isSheeshCookieDomain() ? 5000 : 60000;
+    if (!force && now - lastFocusCheckAt < minIntervalMs) return;
+    if (!force && !isSheeshCookieDomain() && !currentUser && !getStoredToken()) return;
     lastFocusCheckAt = now;
 
     isVerifyingFocusSession = true;
@@ -416,6 +431,7 @@
           cancelAllPendingSyncTimers();
           storeToken(null, false);
           currentUser = null;
+          hideAdminRestrictionGate();
           setActiveWorkspaceOwner('');
           await wipeCedarLocalWorkspace({ resetInMemory: true, clearActiveUser: true });
           closeAdminModal();
@@ -436,12 +452,14 @@
           currentUser = serverUser;
           if (!currentUser || !currentUser.isAdmin) {
             closeAdminModal();
+            hideAdminRestrictionGate();
           }
           updateGlobalIndicators();
           if (currentUser) {
             await handlePostAuthCedarSync(currentUser);
             renderModalState();
           } else {
+            hideAdminRestrictionGate();
             setActiveWorkspaceOwner('');
             await wipeCedarLocalWorkspace({ resetInMemory: true, clearActiveUser: true });
             renderModalState();
@@ -738,8 +756,186 @@
       body.sheesh-logged-in #btn-banner-link-folder {
         display: none !important;
       }
+      #sheesh-admin-restricted-gate {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483620;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: rgba(9, 9, 12, 0.94);
+        backdrop-filter: blur(16px);
+        -webkit-backdrop-filter: blur(16px);
+        font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+      }
+      .sheesh-admin-gate-card {
+        width: 100%;
+        max-width: 440px;
+        background: #141418;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 16px;
+        padding: 28px 26px 24px;
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+        text-align: center;
+        color: #f4f4f5;
+      }
+      .sheesh-admin-gate-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 11px;
+        border-radius: 999px;
+        font-size: 0.74rem;
+        font-weight: 700;
+        letter-spacing: 0.03em;
+        text-transform: uppercase;
+        color: #fca5a5;
+        background: rgba(239, 68, 68, 0.14);
+        border: 1px solid rgba(239, 68, 68, 0.35);
+        margin-bottom: 14px;
+      }
+      .sheesh-admin-gate-title {
+        margin: 0 0 10px 0;
+        font-size: 1.25rem;
+        font-weight: 700;
+        color: #ffffff;
+      }
+      .sheesh-admin-gate-msg {
+        margin: 0 0 8px 0;
+        font-size: 0.95rem;
+        font-weight: 600;
+        line-height: 1.5;
+        color: #f4f4f5;
+      }
+      .sheesh-admin-gate-sub {
+        margin: 0 0 20px 0;
+        font-size: 0.82rem;
+        line-height: 1.5;
+        color: #a1a1aa;
+      }
+      .sheesh-admin-gate-actions {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .sheesh-admin-gate-btn-primary {
+        width: 100%;
+        padding: 11px 16px;
+        border-radius: 10px;
+        border: none;
+        background: #ffffff;
+        color: #09090b;
+        font-size: 0.9rem;
+        font-weight: 700;
+        cursor: pointer;
+        transition: opacity 0.15s ease, transform 0.15s ease;
+      }
+      .sheesh-admin-gate-btn-primary:hover {
+        opacity: 0.92;
+      }
+      .sheesh-admin-gate-btn-primary:disabled {
+        opacity: 0.55;
+        cursor: wait;
+      }
+      .sheesh-admin-gate-btn-secondary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        padding: 10px 16px;
+        border-radius: 10px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: rgba(255, 255, 255, 0.05);
+        color: #e4e4e7;
+        font-size: 0.85rem;
+        font-weight: 600;
+        text-decoration: none;
+        box-sizing: border-box;
+      }
+      .sheesh-admin-gate-btn-secondary:hover {
+        background: rgba(255, 255, 255, 0.1);
+      }
     `;
     (document.head || document.documentElement).appendChild(style);
+  }
+
+  function isAdminRestrictedContext() {
+    try {
+      return !(window.location.pathname || '').toLowerCase().startsWith('/account');
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function hideAdminRestrictionGate() {
+    const gate = document.getElementById('sheesh-admin-restricted-gate');
+    if (gate) gate.remove();
+  }
+
+  function showAdminRestrictionGate() {
+    if (!isAdminRestrictedContext()) return;
+    ensureLoggedInStylesInjected();
+    let gate = document.getElementById('sheesh-admin-restricted-gate');
+    if (!gate) {
+      gate = document.createElement('div');
+      gate.id = 'sheesh-admin-restricted-gate';
+      gate.setAttribute('role', 'dialog');
+      gate.setAttribute('aria-modal', 'true');
+      gate.setAttribute('aria-labelledby', 'sheesh-admin-gate-title');
+      gate.innerHTML = `
+        <div class="sheesh-admin-gate-card">
+          <div class="sheesh-admin-gate-badge">Admin Account</div>
+          <h2 class="sheesh-admin-gate-title" id="sheesh-admin-gate-title">Restricted in Admin</h2>
+          <p class="sheesh-admin-gate-msg">You're in Admin — restricted from using this software until you switch accounts.</p>
+          <p class="sheesh-admin-gate-sub">Admin is reserved for account management only. Switch to your personal account to use Cedar.</p>
+          <div class="sheesh-admin-gate-actions">
+            <button type="button" class="sheesh-admin-gate-btn-primary" id="btn-sheesh-admin-gate-switch">Switch Account</button>
+            <a class="sheesh-admin-gate-btn-secondary" href="https://sheesh.gg/account/">Open Account Hub</a>
+          </div>
+        </div>
+      `;
+      (document.body || document.documentElement).appendChild(gate);
+      const switchBtn = gate.querySelector('#btn-sheesh-admin-gate-switch');
+      if (switchBtn) {
+        switchBtn.addEventListener('click', async () => {
+          switchBtn.disabled = true;
+          cancelAllPendingSyncTimers();
+          try {
+            await apiRequest('/auth/logout', { method: 'POST' });
+          } catch (_) {}
+          storeToken(null, false);
+          currentUser = null;
+          setActiveWorkspaceOwner('');
+          await wipeCedarLocalWorkspace({ resetInMemory: true, clearActiveUser: true });
+          hideAdminRestrictionGate();
+          bindTabToCurrentUser(null);
+          updateGlobalIndicators();
+          renderModalState();
+          rerenderAllCedarViews();
+          openSheeshModal('login');
+        });
+      }
+    }
+  }
+
+  async function enforceAdminToolRestriction(user) {
+    cancelAllPendingSyncTimers();
+    loadedWorkspaceUserId = '';
+    await wipeCedarLocalWorkspace({ resetInMemory: true, clearActiveUser: true });
+    rerenderAllCedarViews();
+    const hasCedarRows = Boolean(
+      user &&
+      user.syncManifest &&
+      user.syncManifest.cedar &&
+      Number(user.syncManifest.cedar.rowCount) > 0
+    );
+    if (hasCedarRows) {
+      await apiRequest('/sync/cedar', { method: 'DELETE' }).catch(() => {});
+    }
+    closeSheeshModal({ force: true });
+    updateGlobalIndicators('Synced');
+    showAdminRestrictionGate();
   }
 
   function hasLocalCedarContent() {
@@ -922,6 +1118,12 @@
     if (!incomingUid) return;
 
     cancelAllPendingSyncTimers();
+
+    if (incomingUser && incomingUser.isAdmin && isAdminRestrictedContext()) {
+      await enforceAdminToolRestriction(incomingUser);
+      return;
+    }
+    hideAdminRestrictionGate();
 
     const prevUserId = (() => {
       try { return localStorage.getItem(STORAGE_KEY_ACTIVE_USER) || ''; } catch (_) { return ''; }
@@ -1746,6 +1948,7 @@
   async function pushCedarToCloud(options = {}) {
     const targetUid = (currentUser && currentUser.id) ? String(currentUser.id) : '';
     if (!targetUid || isPullingFromCloud || isPushingToCloud) return;
+    if (currentUser && currentUser.isAdmin && isAdminRestrictedContext()) return;
     if (loadedWorkspaceUserId !== targetUid) {
       console.warn('[SheeshCloud] Blocked cloud push for mismatched workspace owner.');
       return;
@@ -1937,6 +2140,10 @@
   async function pullCedarFromCloud() {
     const targetUid = (currentUser && currentUser.id) ? String(currentUser.id) : '';
     if (!targetUid || isPullingFromCloud) return;
+    if (currentUser && currentUser.isAdmin && isAdminRestrictedContext()) {
+      await enforceAdminToolRestriction(currentUser);
+      return;
+    }
     cancelAllPendingSyncTimers();
     lastSyncedFingerprints.clear();
     lastSyncedPostStamps.clear();
@@ -2374,6 +2581,7 @@
   let lastMetaCheckAt = 0;
   async function checkRemoteMetaAndPullIfNewer(force = false) {
     if (!currentUser || !currentUser.id || isPullingFromCloud || isPushingToCloud || syncDebounceTimer || window.saveTimeout || window._isCedarPointerSelectingText) return;
+    if (currentUser.isAdmin && isAdminRestrictedContext()) return;
     if (loadedWorkspaceUserId !== String(currentUser.id)) return;
     const now = Date.now();
     if (!force && now - lastMetaCheckAt < 30000) return;
@@ -2391,6 +2599,7 @@
 
   function scheduleAutoSync(customDelayMs) {
     if (!currentUser || !currentUser.id || isPullingFromCloud) return;
+    if (currentUser.isAdmin && isAdminRestrictedContext()) return;
     if (loadedWorkspaceUserId !== String(currentUser.id)) return;
     if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
     const delay = typeof customDelayMs === 'number' && customDelayMs >= 0 ? customDelayMs : IDLE_SYNC_DELAY_MS;
@@ -2694,7 +2903,11 @@
 
   function applyOptimisticPillState() {
     if (currentUser) return;
-    if (!getStoredToken()) return;
+    let hasCookieHint = false;
+    try {
+      hasCookieHint = isSheeshCookieDomain() && Boolean(localStorage.getItem(STORAGE_KEY_ACTIVE_USER));
+    } catch (_) {}
+    if (!getStoredToken() && !hasCookieHint) return;
     const sidebarBtn = document.getElementById('sheesh-sidebar-btn');
     const dotInline = document.getElementById('sheesh-sidebar-dot-inline');
     const statusText = document.getElementById('sheesh-sidebar-status-text');
@@ -2713,6 +2926,7 @@
   async function openSheeshModal(initialMode) {
     const modal = document.getElementById('modal-sheesh-cloud');
     if (!modal) return;
+    modal.style.zIndex = '2147483635';
     showAlert('');
     pushModalHistoryState();
 
@@ -3108,6 +3322,7 @@
         } catch (_) {}
         storeToken(null, false);
         currentUser = null;
+        hideAdminRestrictionGate();
         setActiveWorkspaceOwner('');
         await wipeCedarLocalWorkspace({ resetInMemory: true, clearActiveUser: true });
         bindTabToCurrentUser(null);
@@ -3338,6 +3553,7 @@
       }
 
       if (!currentUser) {
+        hideAdminRestrictionGate();
         let staleActiveUid = '';
         try { staleActiveUid = localStorage.getItem(STORAGE_KEY_ACTIVE_USER) || ''; } catch (_) {}
         if (staleActiveUid) {
@@ -3369,6 +3585,7 @@
         return true;
       }
       if (getStoredToken()) return true;
+      if (isSheeshCookieDomain() && localStorage.getItem(STORAGE_KEY_ACTIVE_USER)) return true;
     } catch (_) {}
     return Boolean(currentUser);
   }

@@ -1801,8 +1801,10 @@
           if (found) {
             m.blob = found.blob;
             m.objectUrl = found.objectUrl;
-            m.dataUrl = found.dataUrl || found.objectUrl;
-            m.src = found.dataUrl || found.objectUrl;
+            if (typeof found.dataUrl === 'string' && found.dataUrl.startsWith('data:')) {
+              m.dataUrl = found.dataUrl;
+            }
+            m.src = (typeof found.dataUrl === 'string' && found.dataUrl.startsWith('data:')) ? found.dataUrl : (found.objectUrl || m.src);
           }
         });
       }
@@ -1825,8 +1827,10 @@
         if (found && typeof im === 'object') {
           im.blob = found.blob;
           im.objectUrl = found.objectUrl;
-          im.dataUrl = found.dataUrl || found.objectUrl;
-          im.src = found.dataUrl || found.objectUrl;
+          if (typeof found.dataUrl === 'string' && found.dataUrl.startsWith('data:')) {
+            im.dataUrl = found.dataUrl;
+          }
+          im.src = (typeof found.dataUrl === 'string' && found.dataUrl.startsWith('data:')) ? found.dataUrl : (found.objectUrl || im.src);
           draftsChanged = true;
         }
       });
@@ -1868,8 +1872,8 @@
             relativePath: `/blog/images/${found.filename || base}`,
             blob: found.blob,
             objectUrl: found.objectUrl,
-            dataUrl: found.dataUrl || found.objectUrl,
-            src: found.dataUrl || found.objectUrl
+            dataUrl: (typeof found.dataUrl === 'string' && found.dataUrl.startsWith('data:')) ? found.dataUrl : '',
+            src: (typeof found.dataUrl === 'string' && found.dataUrl.startsWith('data:')) ? found.dataUrl : (found.objectUrl || `/blog/images/${found.filename || base}`)
           });
           draftsChanged = true;
         }

@@ -593,9 +593,14 @@
       }
     }
 
+    const activeUser = (typeof window !== 'undefined' && window.SheeshCloud && typeof window.SheeshCloud.getUser === 'function')
+      ? window.SheeshCloud.getUser()
+      : null;
     const isSheeshHostOrSite = (
       (typeof window !== 'undefined' && window.location && String(window.location.hostname || '').toLowerCase() === 'cedar.sheesh.gg') ||
-      String(cfg.name || '').trim().toUpperCase().startsWith('SHEESH')
+      String(cfg.name || '').trim().toUpperCase().startsWith('SHEESH') ||
+      String(cfg.githubRepo || '').trim().toLowerCase() === 'sheeshfr/blog' ||
+      Boolean(activeUser && !activeUser.isAdmin && String(activeUser.username || '').trim().toLowerCase() === 'monkey_man')
     );
     if (isSheeshHostOrSite) {
       addUrl(`https://sheesh.gg/blog/images/${encodedName}`);
@@ -731,7 +736,8 @@
         if (!vp) continue;
         try {
           const b = await vStorage.readBlob(vp);
-          if (b && b.size > 0) return b;
+          const bType = String((b && b.type) || '').toLowerCase();
+          if (b && b.size > 0 && !bType.includes('text/html') && !bType.includes('application/json')) return b;
         } catch (e) {}
       }
     }
@@ -989,9 +995,13 @@
               reader.onerror = () => resolve('');
               reader.readAsDataURL(imgObj.blob);
             });
-            imgObj.dataUrl = dUrl || imgObj.objectUrl;
+            if (dUrl && dUrl.startsWith('data:')) {
+              imgObj.dataUrl = dUrl;
+            } else {
+              delete imgObj.dataUrl;
+            }
           } catch (e) {
-            imgObj.dataUrl = imgObj.objectUrl;
+            delete imgObj.dataUrl;
           }
         }
       }
@@ -1059,7 +1069,10 @@
     item.className = 'media-masonry-item' + (img.isSiteMedia ? ' is-site-media' : '');
     item.dataset.filename = img.filename;
 
-    let src = img.objectUrl || img.dataUrl || (img.blob ? URL.createObjectURL(img.blob) : '');
+    if (typeof img.dataUrl === 'string' && img.dataUrl.startsWith('blob:')) {
+      delete img.dataUrl;
+    }
+    let src = img.objectUrl || img.dataUrl || (img.blob instanceof Blob ? URL.createObjectURL(img.blob) : '');
     if (!src && typeof window !== 'undefined' && window.imageRegistry && typeof window.imageRegistry.get === 'function') {
       const cleanFn = String(img.filename || '').split('/').pop().split('\\').pop();
       const reg = window.imageRegistry.get(img.filename)
@@ -1069,10 +1082,10 @@
         || window.imageRegistry.get(`images/${cleanFn}`)
         || window.imageRegistry.get(`blog/images/${cleanFn}`);
       if (reg && typeof reg === 'object') {
-        src = reg.objectUrl || reg.dataUrl || (reg.blob instanceof Blob ? URL.createObjectURL(reg.blob) : '');
+        src = reg.objectUrl || (reg.dataUrl && String(reg.dataUrl).startsWith('data:') ? reg.dataUrl : '') || (reg.blob instanceof Blob ? URL.createObjectURL(reg.blob) : '');
         if (src) {
-          img.objectUrl = reg.objectUrl || src;
-          img.dataUrl = reg.dataUrl || src;
+          if (reg.objectUrl) img.objectUrl = reg.objectUrl;
+          if (reg.dataUrl && String(reg.dataUrl).startsWith('data:')) img.dataUrl = reg.dataUrl;
           if (reg.blob instanceof Blob) img.blob = reg.blob;
         }
       }
@@ -1089,7 +1102,7 @@
     const tagsText = (img.tags && img.tags.length > 0) ? img.tags.map(t => '#' + t).join(' ') : '';
 
     item.innerHTML = `
-      <img src="${src || ''}" alt="${escapeHtml(img.filename)}" class="media-masonry-img" data-filename="${escapeHtml(img.filename)}" loading="lazy">
+      <img src="${src || ''}" alt="${escapeHtml(img.filename)}" class="media-masonry-img" data-filename="${escapeHtml(img.filename)}">
       <div class="media-masonry-info">
         <span class="media-masonry-title">${escapeHtml(displayTitle)}</span>
         ${tagsText ? `<span class="media-masonry-tags">${escapeHtml(tagsText)}</span>` : ''}
@@ -1098,6 +1111,7 @@
 
     const isBuiltInStaticAsset = /^(?:\/)?(?:logo\.(?:png|svg)|icon\.(?:png|ico)|images\/(?:Lamp\.png|sunflower-showcase\.jpg))$/i.test(String(src || '').trim());
     const isStudioBrokenHttp = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|cedar\.sheesh\.gg|cedar\.pub|www\.cedar\.pub)(?::\d+)?\//i.test(String(src || '').trim());
+    const isDeadBlobUrl = src.startsWith('blob:') && !(img.blob instanceof Blob);
     let hydrationStarted = false;
     const hydrateThumbFromVault = () => {
       if (hydrationStarted) return;
@@ -1106,21 +1120,31 @@
         if (blob) {
           img.blob = blob;
           img.objectUrl = URL.createObjectURL(blob);
-          if (!img.dataUrl || !img.dataUrl.startsWith('data:')) {
-            img.dataUrl = img.objectUrl;
-          }
+          const thumbImg = item.querySelector('.media-masonry-img');
+          if (thumbImg) thumbImg.src = img.objectUrl;
           if (window.imageRegistry) {
             imageRegistry.set(img.filename, img);
             imageRegistry.set(relPath, img);
           }
-          const thumbImg = item.querySelector('.media-masonry-img');
-          if (thumbImg) thumbImg.src = img.objectUrl;
+          if ((!img.dataUrl || !String(img.dataUrl).startsWith('data:')) && typeof FileReader !== 'undefined') {
+            const reader = new FileReader();
+            reader.onloadend = () => {
+              if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
+                img.dataUrl = reader.result;
+                if (window.imageRegistry) {
+                  imageRegistry.set(img.filename, img);
+                  imageRegistry.set(relPath, img);
+                }
+              }
+            };
+            reader.readAsDataURL(blob);
+          }
         }
       });
     };
 
-    // Asynchronously resolve blob from Virtual Vault / SheeshVault if not already a data: or blob: URL
-    if (!src || isStudioBrokenHttp || (!src.startsWith('data:') && !src.startsWith('blob:') && !src.startsWith('http') && !isBuiltInStaticAsset)) {
+    // Asynchronously resolve blob from Virtual Vault / SheeshVault / live site if not already a valid data:/blob: URL
+    if (!src || isStudioBrokenHttp || isDeadBlobUrl || (!src.startsWith('data:') && !src.startsWith('blob:') && !src.startsWith('http') && !isBuiltInStaticAsset)) {
       hydrateThumbFromVault();
     } else {
       const thumbImg = item.querySelector('.media-masonry-img');
@@ -1180,16 +1204,23 @@
     lightboxImg.src = src || '';
     lightboxImg.alt = img.filename || 'Media Asset';
 
-    // Asynchronously resolve if not yet a data: or blob: URL in memory
-    if (!src || (!src.startsWith('data:') && !src.startsWith('blob:') && !src.startsWith('http'))) {
+    // Asynchronously resolve if not yet a valid data:, blob:, or http URL in memory
+    const isDeadLightboxBlob = src.startsWith('blob:') && !(img.blob instanceof Blob);
+    if (!src || isDeadLightboxBlob || (!src.startsWith('data:') && !src.startsWith('blob:') && !src.startsWith('http'))) {
       resolveMediaBlob(img.filename, img).then(blob => {
         if (blob) {
           img.blob = blob;
           img.objectUrl = URL.createObjectURL(blob);
-          if (!img.dataUrl || !img.dataUrl.startsWith('data:')) {
-            img.dataUrl = img.objectUrl;
-          }
           lightboxImg.src = img.objectUrl;
+          if ((!img.dataUrl || !String(img.dataUrl).startsWith('data:')) && typeof FileReader !== 'undefined') {
+            const reader = new FileReader();
+            reader.onloadend = () => {
+              if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
+                img.dataUrl = reader.result;
+              }
+            };
+            reader.readAsDataURL(blob);
+          }
         }
       });
     }
@@ -1606,7 +1637,7 @@
             await (window.CedarVirtualStorage || window.OutpostVirtualStorage).writeBlob(`media/${img.filename}`, blob);
             img.blob = blob;
             img.objectUrl = URL.createObjectURL(blob);
-            img.dataUrl = img.objectUrl;
+            delete img.dataUrl;
             migratedCount++;
           }
         } catch (err) {
@@ -2325,7 +2356,7 @@
       postId: 'page_links',
       title: title || cleanFn,
       tags: ['links'],
-      dataUrl: dataUrl || objectUrl,
+      dataUrl: (dataUrl && String(dataUrl).startsWith('data:')) ? dataUrl : '',
       objectUrl: objectUrl,
       blob: blob,
       createdAt: Date.now()

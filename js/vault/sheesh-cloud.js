@@ -233,6 +233,7 @@
   let initPromise = null;
   let lastSyncedFingerprints = new Map();
   let lastSyncedPostStamps = new Map();
+  let configSyncBlockedDueToCorruption = false;
   let boundTabUserId = '';
   let loadedWorkspaceUserId = '';
   let hasInitializedTabSession = false;
@@ -504,6 +505,7 @@
     cancelAllPendingSyncTimers();
     lastSyncedFingerprints.clear();
     lastSyncedPostStamps.clear();
+    configSyncBlockedDueToCorruption = false;
     lastServerUpdatedAt = 0;
     loadedWorkspaceUserId = '';
     try {
@@ -987,6 +989,7 @@
     await apiRequest('/sync/cedar', { method: 'DELETE' }).catch(() => {});
     lastSyncedFingerprints.clear();
     lastSyncedPostStamps.clear();
+    configSyncBlockedDueToCorruption = false;
     lastServerUpdatedAt = 0;
 
     try {
@@ -1267,7 +1270,9 @@
       throw new Error('Please sign in to continue.');
     }
     if (!resp.ok) {
-      throw new Error(data.error || `Request failed (${resp.status})`);
+      const err = new Error(data.error || `Request failed (${resp.status})`);
+      err.status = resp.status;
+      throw err;
     }
     return data;
   }
@@ -1710,31 +1715,53 @@
       return;
     }
     const totalChunks = Math.ceil(rawStr.length / CHUNK_SIZE);
-    logicalItems[key] = JSON.stringify({ __sheeshChunked: true, count: totalChunks });
+    logicalItems[key] = JSON.stringify({ __sheeshChunked: true, count: totalChunks, len: rawStr.length });
     for (let i = 0; i < totalChunks; i++) {
       logicalItems[`${key}__part_${i}`] = rawStr.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
     }
   }
 
-  function decodeChunkedItems(rawItems) {
+  function decodeChunkedItemsWithDiagnostics(rawItems) {
     const out = {};
+    const corruptKeys = new Set();
+    if (!rawItems || typeof rawItems !== 'object') {
+      return { items: out, corruptKeys };
+    }
     for (const k of Object.keys(rawItems)) {
       if (k.includes('__part_')) continue;
       const val = rawItems[k];
-      if (val && val.startsWith('{"__sheeshChunked":true,')) {
+      if (typeof val === 'string' && val.startsWith('{"__sheeshChunked":true,')) {
         const meta = safeJsonParse(val, null);
-        if (meta && meta.__sheeshChunked && typeof meta.count === 'number') {
+        if (meta && meta.__sheeshChunked && typeof meta.count === 'number' && meta.count > 0) {
           let joined = '';
+          let missingPart = false;
           for (let i = 0; i < meta.count; i++) {
-            joined += (rawItems[`${k}__part_${i}`] || '');
+            const partVal = rawItems[`${k}__part_${i}`];
+            if (typeof partVal !== 'string') {
+              missingPart = true;
+              break;
+            }
+            joined += partVal;
+          }
+          if (missingPart || (typeof meta.len === 'number' && joined.length !== meta.len)) {
+            corruptKeys.add(k);
+            console.warn(`[SheeshCloud] Detected incomplete/corrupt chunked item: ${k}`);
+            continue;
           }
           out[k] = joined;
           continue;
         }
+        corruptKeys.add(k);
+        console.warn(`[SheeshCloud] Detected invalid chunk manifest: ${k}`);
+        continue;
       }
       out[k] = val;
     }
-    return out;
+    return { items: out, corruptKeys };
+  }
+
+  function decodeChunkedItems(rawItems) {
+    return decodeChunkedItemsWithDiagnostics(rawItems).items;
   }
 
   function normalizeMediaSyncKey(rawPath) {
@@ -1805,26 +1832,43 @@
     });
   }
 
-  async function uploadBatchedItemsToCedarCloud(payloadMap, deleteKeys = [], keepalive = false, expectedUserId = '') {
-    const allKeys = Object.keys(payloadMap);
-    if (allKeys.length === 0 && deleteKeys.length === 0) return;
+  async function sendSyncBatchWithRetry(batchBody, allowKeepalive, expectedUserId) {
+    const maxAttempts = 2;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (expectedUserId && (!currentUser || String(currentUser.id) !== expectedUserId || loadedWorkspaceUserId !== expectedUserId)) {
+        throw new Error('Aborted cloud write due to account switch.');
+      }
+      try {
+        const putRes = await apiRequest('/sync/cedar', {
+          method: 'PUT',
+          keepalive: Boolean(allowKeepalive),
+          body: batchBody
+        });
+        if (putRes && putRes.updatedAt) {
+          lastServerUpdatedAt = Math.max(lastServerUpdatedAt, Number(putRes.updatedAt));
+        }
+        return putRes;
+      } catch (err) {
+        const st = Number(err && err.status);
+        const nonRetryable = st === 400 || st === 401 || st === 403 || st === 413;
+        if (nonRetryable || attempt + 1 >= maxAttempts) {
+          throw err;
+        }
+        await new Promise(r => setTimeout(r, 450));
+      }
+    }
+  }
 
-    const MAX_BATCH_KEYS = 20;
-    const MAX_BATCH_CHARS = 420000;
+  function packKeysIntoBatches(keysList, payloadMap, maxKeys, maxChars) {
     const batches = [];
     let currentObj = {};
     let currentKeyCount = 0;
     let currentCharCount = 0;
-
-    for (const k of allKeys) {
+    for (const k of keysList) {
       const val = String(payloadMap[k] || '');
       const entryChars = k.length + val.length;
-      if (currentKeyCount > 0 && (currentKeyCount >= MAX_BATCH_KEYS || currentCharCount + entryChars > MAX_BATCH_CHARS)) {
-        const reqBody = { items: currentObj };
-        if (batches.length === 0 && deleteKeys.length > 0) {
-          reqBody.deleteKeys = deleteKeys.slice(0, 64);
-        }
-        batches.push(reqBody);
+      if (currentKeyCount > 0 && (currentKeyCount >= maxKeys || currentCharCount + entryChars > maxChars)) {
+        batches.push({ items: currentObj });
         currentObj = {};
         currentKeyCount = 0;
         currentCharCount = 0;
@@ -1834,34 +1878,69 @@
       currentCharCount += entryChars;
     }
     if (currentKeyCount > 0) {
-      const reqBody = { items: currentObj };
-      if (batches.length === 0 && deleteKeys.length > 0) {
-        reqBody.deleteKeys = deleteKeys.slice(0, 64);
-      }
-      batches.push(reqBody);
+      batches.push({ items: currentObj });
     }
-    if (batches.length === 0 && deleteKeys.length > 0) {
-      batches.push({ items: {}, deleteKeys: deleteKeys.slice(0, 64) });
+    return batches;
+  }
+
+  async function uploadBatchedItemsToCedarCloud(payloadMap, deleteKeys = [], keepalive = false, expectedUserId = '') {
+    const allKeys = Object.keys(payloadMap || {});
+    const cleanDeleteKeys = Array.isArray(deleteKeys) ? deleteKeys.filter(Boolean) : [];
+    if (allKeys.length === 0 && cleanDeleteKeys.length === 0) return;
+
+    const MAX_BATCH_KEYS = 20;
+    const MAX_BATCH_CHARS = 400000;
+    const MAX_DELETE_KEYS = 24;
+
+    // Upload __part_* chunks BEFORE manifest keys so no manifest ever points to missing parts
+    const partKeys = allKeys.filter(k => k.includes('__part_'));
+    const manifestKeys = allKeys.filter(k => !k.includes('__part_'));
+
+    const partBatches = packKeysIntoBatches(partKeys, payloadMap, MAX_BATCH_KEYS, MAX_BATCH_CHARS);
+    const manifestBatches = packKeysIntoBatches(manifestKeys, payloadMap, MAX_BATCH_KEYS, MAX_BATCH_CHARS);
+    const deleteBatches = [];
+    for (let i = 0; i < cleanDeleteKeys.length; i += MAX_DELETE_KEYS) {
+      deleteBatches.push({ items: {}, deleteKeys: cleanDeleteKeys.slice(i, i + MAX_DELETE_KEYS) });
     }
 
-    let nextIdx = 0;
-    const workerCount = keepalive ? 1 : Math.min(3, batches.length);
-    await Promise.all(Array.from({ length: workerCount }, async () => {
-      while (nextIdx < batches.length) {
-        if (expectedUserId && (!currentUser || String(currentUser.id) !== expectedUserId || loadedWorkspaceUserId !== expectedUserId)) {
-          throw new Error('Aborted cloud write due to account switch.');
+    // If there is only a single manifest batch (no part batches) and <= 24 deletes, fold deletes into that batch
+    if (partBatches.length === 0 && manifestBatches.length === 1 && deleteBatches.length === 1) {
+      manifestBatches[0].deleteKeys = deleteBatches[0].deleteKeys;
+      deleteBatches.length = 0;
+    }
+
+    const totalBatches = partBatches.length + manifestBatches.length + deleteBatches.length;
+    let useKeepalive = false;
+    if (keepalive && totalBatches === 1) {
+      const singleBody = partBatches[0] || manifestBatches[0] || deleteBatches[0];
+      try {
+        if (JSON.stringify(singleBody).length < 50000) {
+          useKeepalive = true;
         }
-        const idx = nextIdx++;
-        const putRes = await apiRequest('/sync/cedar', {
-          method: 'PUT',
-          keepalive: Boolean(keepalive),
-          body: batches[idx]
-        });
-        if (putRes && putRes.updatedAt) {
-          lastServerUpdatedAt = Math.max(lastServerUpdatedAt, Number(putRes.updatedAt));
+      } catch (_) {}
+    }
+
+    // Phase 1: Upload all __part_* chunk batches first (aborts before manifests if any part fails)
+    if (partBatches.length > 0) {
+      let nextPartIdx = 0;
+      const partWorkers = Math.min(2, partBatches.length);
+      await Promise.all(Array.from({ length: partWorkers }, async () => {
+        while (nextPartIdx < partBatches.length) {
+          const idx = nextPartIdx++;
+          await sendSyncBatchWithRetry(partBatches[idx], useKeepalive, expectedUserId);
         }
-      }
-    }));
+      }));
+    }
+
+    // Phase 2: Upload manifest batches sequentially
+    for (const batch of manifestBatches) {
+      await sendSyncBatchWithRetry(batch, useKeepalive, expectedUserId);
+    }
+
+    // Phase 3: Process deletions in safe <=24-key batches
+    for (const delBatch of deleteBatches) {
+      await sendSyncBatchWithRetry(delBatch, useKeepalive, expectedUserId);
+    }
   }
 
   function computeFastPostStamp(post) {
@@ -1910,10 +1989,135 @@
     }
   }
 
-  function snapshotCedarFingerprints() {
+  function extractDecoupledConfigAndAssets(rawCfg) {
+    const safeCfg = stripSecretsFromConfig(rawCfg);
+    const assetMap = {};
+
+    const extractAsset = (assetKey, val) => {
+      if (typeof val === 'string' && val.startsWith('data:') && val.length > 4000 && val.length < MAX_MEDIA_CHARS) {
+        assetMap[assetKey] = val;
+        return `__cloudAsset:${assetKey}__`;
+      }
+      return val;
+    };
+
+    if (safeCfg.design && safeCfg.design.branding && typeof safeCfg.design.branding === 'object') {
+      const b = safeCfg.design.branding;
+      if (typeof b.generalLogo === 'string' && b.generalLogo.startsWith('data:') && b.generalLogo.length > 4000) {
+        b.generalLogo = extractAsset('asset:branding:generalLogo', b.generalLogo);
+      }
+      if (typeof b.originalLogo === 'string' && b.originalLogo.startsWith('data:') && b.originalLogo.length > 4000) {
+        b.originalLogo = extractAsset('asset:branding:originalLogo', b.originalLogo);
+      }
+      if (typeof b.tabLogo === 'string' && b.tabLogo.startsWith('data:') && b.tabLogo.length > 4000) {
+        b.tabLogo = extractAsset('asset:branding:tabLogo', b.tabLogo);
+      }
+    }
+
+    if (safeCfg.design && safeCfg.design.masthead && safeCfg.design.masthead.elements && safeCfg.design.masthead.elements.logo) {
+      const mLogo = safeCfg.design.masthead.elements.logo;
+      if (typeof mLogo.customImage === 'string' && mLogo.customImage.startsWith('data:') && mLogo.customImage.length > 4000) {
+        mLogo.customImage = extractAsset('asset:branding:mastheadLogo', mLogo.customImage);
+      }
+    }
+
+    if (typeof safeCfg.logo === 'string' && safeCfg.logo.startsWith('data:') && safeCfg.logo.length > 4000) {
+      safeCfg.logo = extractAsset('asset:branding:logo', safeCfg.logo);
+    }
+
+    let primaryAuthorAvatarRaw = '';
+    if (Array.isArray(safeCfg.authors)) {
+      safeCfg.authors.forEach((auth, idx) => {
+        if (!auth || typeof auth !== 'object' || typeof auth.avatar !== 'string') return;
+        if (idx === 0) primaryAuthorAvatarRaw = auth.avatar;
+        if (auth.avatar.startsWith('data:') && auth.avatar.length > 4000) {
+          const aKey = idx === 0 ? 'asset:author:primaryAvatar' : `asset:author:idx_${idx}`;
+          auth.avatar = extractAsset(aKey, auth.avatar);
+        }
+      });
+    }
+
+    if (typeof safeCfg.authorAvatar === 'string' && safeCfg.authorAvatar.startsWith('data:') && safeCfg.authorAvatar.length > 4000) {
+      if (primaryAuthorAvatarRaw && safeCfg.authorAvatar === primaryAuthorAvatarRaw && assetMap['asset:author:primaryAvatar']) {
+        safeCfg.authorAvatar = '__cloudAsset:asset:author:primaryAvatar__';
+      } else {
+        safeCfg.authorAvatar = extractAsset('asset:author:legacyAvatar', safeCfg.authorAvatar);
+      }
+    }
+
+    return { safeCfg, assetMap };
+  }
+
+  function applyCloudAssetsToConfig(cfg, itemsMap) {
+    if (!cfg || typeof cfg !== 'object' || !itemsMap || typeof itemsMap !== 'object') return;
+    const resolveAsset = (val) => {
+      if (typeof val === 'string' && val.startsWith('__cloudAsset:') && val.endsWith('__')) {
+        const key = val.slice('__cloudAsset:'.length, -2);
+        return (typeof itemsMap[key] === 'string' && itemsMap[key].startsWith('data:')) ? itemsMap[key] : '';
+      }
+      return val;
+    };
+
+    if (cfg.design && cfg.design.branding && typeof cfg.design.branding === 'object') {
+      const b = cfg.design.branding;
+      b.generalLogo = resolveAsset(b.generalLogo);
+      if (b.originalLogo === '__sameAsGeneralLogo__') {
+        b.originalLogo = b.generalLogo || '';
+      } else {
+        b.originalLogo = resolveAsset(b.originalLogo);
+      }
+      b.tabLogo = resolveAsset(b.tabLogo);
+    }
+
+    if (cfg.design && cfg.design.masthead && cfg.design.masthead.elements && cfg.design.masthead.elements.logo) {
+      cfg.design.masthead.elements.logo.customImage = resolveAsset(cfg.design.masthead.elements.logo.customImage);
+    }
+
+    if (cfg.logo !== undefined) {
+      cfg.logo = resolveAsset(cfg.logo);
+    }
+
+    if (Array.isArray(cfg.authors)) {
+      cfg.authors.forEach((auth) => {
+        if (auth && typeof auth === 'object' && auth.avatar !== undefined) {
+          auth.avatar = resolveAsset(auth.avatar);
+        }
+      });
+    }
+
+    if (cfg.authorAvatar !== undefined) {
+      cfg.authorAvatar = resolveAsset(cfg.authorAvatar);
+    }
+  }
+
+  function isFactoryBlankConfigForNonEmptyWorkspace(cfg, draftsArr) {
+    if (!cfg || typeof cfg !== 'object') return true;
+    const rawName = String(cfg.name || '').trim();
+    const isDefaultName = !rawName || rawName === 'Cedar' || rawName === 'My Cedar Site' || rawName === 'My Blog Slice';
+    const rawAuthor = String(cfg.defaultAuthor || '').trim();
+    const isDefaultAuthor = !rawAuthor || rawAuthor === 'Cedar Staff' || rawAuthor === 'Cedar';
+    const hasNamedAuthors = Array.isArray(cfg.authors) && cfg.authors.some(a => {
+      const n = String((a && typeof a === 'object' ? a.name : a) || '').trim();
+      return n && n !== 'Cedar Staff' && n !== 'Cedar' && n !== 'Author';
+    });
+    const branding = (cfg.design && cfg.design.branding) || {};
+    const hasLogo = typeof branding.generalLogo === 'string' && branding.generalLogo.startsWith('data:');
+    const builtInIds = new Set(['page_rss', 'page_about', 'page_about_cedar', 'page_links', 'page_all']);
+    const hasNonBuiltInPosts = Array.isArray(draftsArr) && draftsArr.some(d => d && d.id && !builtInIds.has(String(d.id)) && !d.isCategoryAggregate);
+    return isDefaultName && isDefaultAuthor && !hasNamedAuthors && !hasLogo && hasNonBuiltInPosts;
+  }
+
+  function snapshotCedarFingerprints(pulledKeysSet) {
     try {
-      const safeCfg = stripSecretsFromConfig(window.projectConfig || {});
-      lastSyncedFingerprints.set('config:main', JSON.stringify(safeCfg));
+      const { safeCfg, assetMap } = extractDecoupledConfigAndAssets(window.projectConfig || {});
+      if (!configSyncBlockedDueToCorruption) {
+        lastSyncedFingerprints.set('config:main', JSON.stringify(safeCfg));
+      }
+      for (const [aKey, aVal] of Object.entries(assetMap)) {
+        if (!pulledKeysSet || pulledKeysSet.has(aKey)) {
+          lastSyncedFingerprints.set(aKey, aVal);
+        }
+      }
 
       let brandingRaw = localStorage.getItem('cedar_branding_files_v1');
       if (!brandingRaw && window.brandingFiles && typeof window.brandingFiles === 'object') {
@@ -1937,6 +2141,10 @@
             if (!im || typeof im !== 'object') return;
             delete im.blob;
             delete im.objectUrl;
+            if (typeof im.dataUrl === 'string' && im.dataUrl.startsWith('blob:')) delete im.dataUrl;
+            if (typeof im.src === 'string' && im.src.startsWith('blob:')) {
+              im.src = im.relativePath || (im.filename ? `/blog/images/${im.filename}` : '');
+            }
             if (!im.dataUrl && im.src && String(im.src).startsWith('data:')) {
               im.dataUrl = im.src;
             }
@@ -1950,8 +2158,19 @@
                 im.dataUrl = regData;
               }
             }
-            if (im.src && im.dataUrl && im.src === im.dataUrl) {
-              delete im.src;
+            const cleanFn = im.filename ? String(im.filename).split('/').pop().split('\\').pop().split('?')[0] : '';
+            if (cleanFn && typeof im.dataUrl === 'string' && im.dataUrl.startsWith('data:') && im.dataUrl.length < MAX_MEDIA_CHARS) {
+              const imgCloudKey = normalizeMediaSyncKey('img/' + cleanFn);
+              if (imgCloudKey) {
+                if (!pulledKeysSet || pulledKeysSet.has(imgCloudKey)) {
+                  lastSyncedFingerprints.set(imgCloudKey, im.dataUrl);
+                }
+                im.dataUrl = `__cloudMedia:${imgCloudKey}__`;
+              }
+            }
+            if (im.src && String(im.src).startsWith('data:')) {
+              im.src = im.relativePath || (cleanFn ? `/blog/images/${cleanFn}` : '');
+              if (!im.src) delete im.src;
             }
           });
         }
@@ -1977,14 +2196,38 @@
     const payloadMap = {};
     const activeLogicalKeys = new Set(['config:main', 'index:posts']);
     const embeddedMediaPaths = new Set();
+    const pendingFingerprints = new Map();
+    const pendingPostStamps = new Map();
+    const pendingDeletes = [];
 
     try {
-      // 1. Project Config (stripped of githubToken, local vaultPath, and redundant branding copies)
-      const safeCfg = stripSecretsFromConfig(window.projectConfig || {});
-      const cfgJson = JSON.stringify(safeCfg);
-      if (!isDeltaOnly || lastSyncedFingerprints.get('config:main') !== cfgJson) {
-        encodeChunkedItem(payloadMap, 'config:main', cfgJson);
-        lastSyncedFingerprints.set('config:main', cfgJson);
+      const draftsArr = Array.isArray(window.drafts) ? window.drafts : [];
+
+      // 1. Project Config (stripped of secrets and heavy logos/avatars, which sync under asset:*)
+      const { safeCfg, assetMap } = extractDecoupledConfigAndAssets(window.projectConfig || {});
+      for (const [aKey, aVal] of Object.entries(assetMap)) {
+        activeLogicalKeys.add(aKey);
+        if (!isDeltaOnly || lastSyncedFingerprints.get(aKey) !== aVal) {
+          encodeChunkedItem(payloadMap, aKey, aVal);
+          pendingFingerprints.set(aKey, aVal);
+        }
+      }
+
+      const blockConfigOverwrite = configSyncBlockedDueToCorruption || (
+        !options.allowFactoryReset &&
+        isFactoryBlankConfigForNonEmptyWorkspace(window.projectConfig || {}, draftsArr)
+      );
+      if (blockConfigOverwrite) {
+        console.warn('[SheeshCloud] Guarded config:main from overwriting cloud settings with factory defaults.');
+        for (const prevKey of lastSyncedFingerprints.keys()) {
+          if (prevKey.startsWith('asset:')) activeLogicalKeys.add(prevKey);
+        }
+      } else {
+        const cfgJson = JSON.stringify(safeCfg);
+        if (!isDeltaOnly || lastSyncedFingerprints.get('config:main') !== cfgJson) {
+          encodeChunkedItem(payloadMap, 'config:main', cfgJson);
+          pendingFingerprints.set('config:main', cfgJson);
+        }
       }
 
       // 2. Branding Files (favicon, avatar, site logo data URLs)
@@ -1997,14 +2240,13 @@
           activeLogicalKeys.add('branding:files');
           if (!isDeltaOnly || lastSyncedFingerprints.get('branding:files') !== brandingRaw) {
             encodeChunkedItem(payloadMap, 'branding:files', brandingRaw);
-            lastSyncedFingerprints.set('branding:files', brandingRaw);
+            pendingFingerprints.set('branding:files', brandingRaw);
           }
         }
       } catch (_) {}
 
-      // 3. Individual Posts / Pages / Drafts (with deduplicated authorAvatar and image src/dataUrl)
+      // 3. Individual Posts / Pages / Drafts (with decoupled media:img/* assets so posts stay small and atomic)
       const defaultAuthorAvatar = (window.projectConfig && Array.isArray(window.projectConfig.authors) && window.projectConfig.authors[0] && window.projectConfig.authors[0].avatar) || '';
-      const draftsArr = Array.isArray(window.drafts) ? window.drafts : [];
       for (const post of draftsArr) {
         if (!post || !post.id) continue;
         const key = `post:${String(post.id).replace(/[^a-zA-Z0-9:_./-]/g, '_')}`;
@@ -2018,11 +2260,31 @@
             if (im.filename) embeddedMediaPaths.add(String(im.filename));
             if (im.id) embeddedMediaPaths.add(String(im.id));
             if (im.name) embeddedMediaPaths.add(String(im.name));
+            if (im.filename) {
+              const cfn = String(im.filename).split('/').pop().split('\\').pop().split('?')[0];
+              const mKey = cfn ? normalizeMediaSyncKey('img/' + cfn) : '';
+              if (mKey) activeLogicalKeys.add(mKey);
+            }
           });
         }
 
         const fastStamp = computeFastPostStamp(post);
         if (isDeltaOnly && lastSyncedPostStamps.get(key) === fastStamp && lastSyncedFingerprints.has(key)) {
+          // Still ensure decoupled media:img/* keys exist in activeLogicalKeys & upload if missing from lastSyncedFingerprints
+          if (Array.isArray(post.images)) {
+            for (const im of post.images) {
+              if (!im || typeof im !== 'object' || !im.filename) continue;
+              const cfn = String(im.filename).split('/').pop().split('\\').pop().split('?')[0];
+              const mKey = cfn ? normalizeMediaSyncKey('img/' + cfn) : '';
+              const dUrl = (typeof im.dataUrl === 'string' && im.dataUrl.startsWith('data:'))
+                ? im.dataUrl
+                : ((typeof im.src === 'string' && im.src.startsWith('data:')) ? im.src : '');
+              if (mKey && dUrl && dUrl.length < MAX_MEDIA_CHARS && !lastSyncedFingerprints.has(mKey)) {
+                encodeChunkedItem(payloadMap, mKey, dUrl);
+                pendingFingerprints.set(mKey, dUrl);
+              }
+            }
+          }
           continue;
         }
 
@@ -2036,10 +2298,18 @@
             const origBlob = im.blob;
             delete im.blob;
             delete im.objectUrl;
-            if (!im.dataUrl && im.src && String(im.src).startsWith('data:')) {
+            // Strip dead ephemeral blob: URLs so they are never persisted to cloud
+            if (typeof im.dataUrl === 'string' && im.dataUrl.startsWith('blob:')) {
+              delete im.dataUrl;
+            }
+            if (typeof im.src === 'string' && im.src.startsWith('blob:')) {
+              im.src = im.relativePath || (im.filename ? `/blog/images/${im.filename}` : '');
+              if (!im.src) delete im.src;
+            }
+            if ((!im.dataUrl || !String(im.dataUrl).startsWith('data:')) && im.src && String(im.src).startsWith('data:')) {
               im.dataUrl = im.src;
             }
-            if (!im.dataUrl) {
+            if (!im.dataUrl || !String(im.dataUrl).startsWith('data:')) {
               const regData = getImageRegistryValue(im.relativePath)
                 || getImageRegistryValue(im.savedRelPath)
                 || getImageRegistryValue(im.filename)
@@ -2049,36 +2319,47 @@
                 im.dataUrl = regData;
               }
             }
-            if (!im.dataUrl && origBlob instanceof Blob) {
+            if ((!im.dataUrl || !String(im.dataUrl).startsWith('data:')) && origBlob instanceof Blob) {
               const bData = await readBlobAsDataUrl(origBlob);
               if (bData && bData.startsWith('data:') && bData.length < MAX_MEDIA_CHARS) {
                 im.dataUrl = bData;
               }
             }
-            if (!im.dataUrl && im.filename) {
-              const cleanFn = String(im.filename).split('/').pop().split('\\').pop().split('?')[0];
-              if (cleanFn) {
-                let recoveredBlob = null;
-                try {
-                  if (window.CedarVirtualStorage && typeof window.CedarVirtualStorage.readBlob === 'function') {
-                    recoveredBlob = await window.CedarVirtualStorage.readBlob(`blog/images/${cleanFn}`).catch(() => null);
-                    if (!recoveredBlob) recoveredBlob = await window.CedarVirtualStorage.readBlob(`media/${cleanFn}`).catch(() => null);
-                  }
-                } catch (_) {}
-                if (!recoveredBlob && typeof window.resolveMediaBlob === 'function') {
-                  recoveredBlob = await window.resolveMediaBlob(cleanFn, im).catch(() => null);
+            const cleanFn = im.filename ? String(im.filename).split('/').pop().split('\\').pop().split('?')[0] : '';
+            if ((!im.dataUrl || !String(im.dataUrl).startsWith('data:')) && cleanFn) {
+              let recoveredBlob = null;
+              try {
+                if (window.CedarVirtualStorage && typeof window.CedarVirtualStorage.readBlob === 'function') {
+                  recoveredBlob = await window.CedarVirtualStorage.readBlob(`blog/images/${cleanFn}`).catch(() => null);
+                  if (!recoveredBlob) recoveredBlob = await window.CedarVirtualStorage.readBlob(`media/${cleanFn}`).catch(() => null);
                 }
-                if (recoveredBlob instanceof Blob && recoveredBlob.size > 0) {
-                  const bData = await readBlobAsDataUrl(recoveredBlob);
-                  if (bData && bData.startsWith('data:') && bData.length < MAX_MEDIA_CHARS) {
-                    im.dataUrl = bData;
-                    setImageRegistryValue(`/blog/images/${cleanFn}`, bData);
-                  }
+              } catch (_) {}
+              if (!recoveredBlob && typeof window.resolveMediaBlob === 'function') {
+                recoveredBlob = await window.resolveMediaBlob(cleanFn, im).catch(() => null);
+              }
+              if (recoveredBlob instanceof Blob && recoveredBlob.size > 0) {
+                const bData = await readBlobAsDataUrl(recoveredBlob);
+                if (bData && bData.startsWith('data:') && bData.length < MAX_MEDIA_CHARS) {
+                  im.dataUrl = bData;
+                  setImageRegistryValue(`/blog/images/${cleanFn}`, bData);
                 }
               }
             }
-            if (im.src && im.dataUrl && im.src === im.dataUrl) {
-              delete im.src;
+            // Decouple valid dataUrl into media:img/<filename> so post JSON stays tiny
+            if (cleanFn && typeof im.dataUrl === 'string' && im.dataUrl.startsWith('data:') && im.dataUrl.length < MAX_MEDIA_CHARS) {
+              const imgCloudKey = normalizeMediaSyncKey('img/' + cleanFn);
+              if (imgCloudKey) {
+                activeLogicalKeys.add(imgCloudKey);
+                if (!isDeltaOnly || lastSyncedFingerprints.get(imgCloudKey) !== im.dataUrl) {
+                  encodeChunkedItem(payloadMap, imgCloudKey, im.dataUrl);
+                  pendingFingerprints.set(imgCloudKey, im.dataUrl);
+                }
+                im.dataUrl = `__cloudMedia:${imgCloudKey}__`;
+              }
+            }
+            if (im.src && String(im.src).startsWith('data:')) {
+              im.src = im.relativePath || (cleanFn ? `/blog/images/${cleanFn}` : '');
+              if (!im.src) delete im.src;
             }
           }
         }
@@ -2086,16 +2367,16 @@
         const postJson = JSON.stringify(postCopy);
         if (!isDeltaOnly || lastSyncedFingerprints.get(key) !== postJson) {
           encodeChunkedItem(payloadMap, key, postJson);
-          lastSyncedFingerprints.set(key, postJson);
+          pendingFingerprints.set(key, postJson);
         }
-        lastSyncedPostStamps.set(key, fastStamp);
+        pendingPostStamps.set(key, fastStamp);
       }
 
       // 4. Post Index Manifest
       const indexIds = JSON.stringify(draftsArr.filter(d => d && d.id).map(d => d.id));
       if (!isDeltaOnly || lastSyncedFingerprints.get('index:posts') !== indexIds) {
         payloadMap['index:posts'] = indexIds;
-        lastSyncedFingerprints.set('index:posts', indexIds);
+        pendingFingerprints.set('index:posts', indexIds);
       }
 
       // 5. Standalone Media Registry (e.g. Links wallpapers & mediaLibrary items not already inside post.images)
@@ -2115,21 +2396,20 @@
           continue;
         }
         const mediaKey = normalizeMediaSyncKey(cleanPath);
-        if (!mediaKey) continue;
+        if (!mediaKey || activeLogicalKeys.has(mediaKey)) continue;
         activeLogicalKeys.add(mediaKey);
         if (!isDeltaOnly || lastSyncedFingerprints.get(mediaKey) !== dataUrl) {
           encodeChunkedItem(payloadMap, mediaKey, dataUrl);
-          lastSyncedFingerprints.set(mediaKey, dataUrl);
+          pendingFingerprints.set(mediaKey, dataUrl);
         }
       }
 
-      // 6. Compute Deleted Keys (removed posts or removed media)
+      // 6. Compute Deleted Keys (removed posts, removed media, or explicitly cleared assets)
       const deleteKeys = [];
       for (const prevKey of Array.from(lastSyncedFingerprints.keys())) {
-        if ((prevKey.startsWith('post:') || prevKey.startsWith('media:')) && !activeLogicalKeys.has(prevKey)) {
+        if ((prevKey.startsWith('post:') || prevKey.startsWith('media:') || prevKey.startsWith('asset:')) && !activeLogicalKeys.has(prevKey)) {
           deleteKeys.push(prevKey);
-          lastSyncedFingerprints.delete(prevKey);
-          lastSyncedPostStamps.delete(prevKey);
+          pendingDeletes.push(prevKey);
         }
       }
       const deletedDraftIds = (window.projectConfig && Array.isArray(window.projectConfig.deletedDraftIds))
@@ -2155,6 +2435,18 @@
       if (headline) headline.textContent = 'Syncing changes...';
 
       await uploadBatchedItemsToCedarCloud(payloadMap, deleteKeys, Boolean(options.keepalive), targetUid);
+
+      // Commit fingerprints ONLY after upload succeeds
+      for (const [k, v] of pendingFingerprints.entries()) {
+        lastSyncedFingerprints.set(k, v);
+      }
+      for (const [k, v] of pendingPostStamps.entries()) {
+        lastSyncedPostStamps.set(k, v);
+      }
+      for (const dk of pendingDeletes) {
+        lastSyncedFingerprints.delete(dk);
+        lastSyncedPostStamps.delete(dk);
+      }
 
       localStorage.setItem(STORAGE_KEY_LAST_SYNC, String(Date.now()));
       updateGlobalIndicators('Synced');
@@ -2185,31 +2477,276 @@
     return null;
   }
 
+  let _cachedSeedItemsPromise = null;
+  async function getAdminCedarSeedDecodedItems() {
+    if (!_cachedSeedItemsPromise) {
+      _cachedSeedItemsPromise = (async () => {
+        const raw = await fetchAdminCedarSeedItems();
+        return raw ? decodeChunkedItems(raw) : null;
+      })();
+    }
+    return await _cachedSeedItemsPromise;
+  }
+
+  function extractMediaFilename(rawRef) {
+    if (!rawRef || typeof rawRef !== 'string') return '';
+    const trimmed = rawRef.trim();
+    if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return '';
+    const clean = trimmed.split('?')[0].split('#')[0].split('/').pop().split('\\').pop().trim();
+    if (!clean || clean === 'img' || clean === 'image') return '';
+    return /\.(webp|png|jpe?g|gif|svg|avif|ico)$/i.test(clean) ? clean : '';
+  }
+
+  function collectSeedImageLookup(seedItems) {
+    const map = new Map();
+    if (!seedItems || typeof seedItems !== 'object') return map;
+    for (const [k, v] of Object.entries(seedItems)) {
+      if (!k.startsWith('post:') || typeof v !== 'string') continue;
+      const p = safeJsonParse(v, null);
+      if (!p || !Array.isArray(p.images)) continue;
+      for (const im of p.images) {
+        if (!im || typeof im !== 'object' || !im.filename) continue;
+        const dUrl = (typeof im.dataUrl === 'string' && im.dataUrl.startsWith('data:'))
+          ? im.dataUrl
+          : ((typeof im.src === 'string' && im.src.startsWith('data:')) ? im.src : '');
+        if (dUrl) {
+          const cleanFn = String(im.filename).split('/').pop().split('\\').pop().split('?')[0].toLowerCase();
+          if (cleanFn) map.set(cleanFn, dUrl);
+        }
+      }
+    }
+    return map;
+  }
+
+  async function restoreMonkeyManIdentityFromSeedIfMissing(pulledItems, wasConfigCorrupt) {
+    if (!window.projectConfig || typeof window.projectConfig !== 'object') return false;
+    const cfg = window.projectConfig;
+    const rawName = String(cfg.name || '').trim();
+    const missingBlogName = !rawName || rawName === 'Cedar' || rawName === 'My Cedar Site' || rawName === 'My Blog Slice';
+
+    const rawAuthor = String(cfg.defaultAuthor || '').trim();
+    const hasRealAuthorInList = Array.isArray(cfg.authors) && cfg.authors.some(a => {
+      const n = String((a && typeof a === 'object' ? a.name : a) || '').trim();
+      return n && n !== 'Cedar Staff' && n !== 'Cedar' && n !== 'Author';
+    });
+    const missingAuthorName = (!rawAuthor || rawAuthor === 'Cedar Staff' || rawAuthor === 'Cedar' || rawAuthor === 'Author') && !hasRealAuthorInList;
+
+    if (!cfg.design || typeof cfg.design !== 'object') cfg.design = {};
+    if (!cfg.design.branding || typeof cfg.design.branding !== 'object') cfg.design.branding = {};
+    const brandingObj = cfg.design.branding;
+    const hasLogo = typeof brandingObj.generalLogo === 'string' && brandingObj.generalLogo.startsWith('data:image/');
+    const missingLogo = !brandingObj.logoExplicitlyRemoved && !hasLogo;
+
+    const primaryAuthorObj = (Array.isArray(cfg.authors) && cfg.authors[0] && typeof cfg.authors[0] === 'object') ? cfg.authors[0] : null;
+    const primaryAv = (primaryAuthorObj && primaryAuthorObj.avatar) || '';
+    const hasAvatar = (typeof primaryAv === 'string' && primaryAv.startsWith('data:image/'))
+      || (typeof cfg.authorAvatar === 'string' && cfg.authorAvatar.startsWith('data:image/'));
+    const missingAuthorAvatar = !cfg.authorAvatarExplicitlyRemoved && !hasAvatar;
+
+    if (!wasConfigCorrupt && !missingBlogName && !missingAuthorName && !missingLogo && !missingAuthorAvatar) {
+      return false;
+    }
+
+    const seedItems = await getAdminCedarSeedDecodedItems();
+    if (!seedItems || !seedItems['config:main']) return false;
+    const seedCfg = safeJsonParse(seedItems['config:main'], null);
+    if (!seedCfg || typeof seedCfg !== 'object') return false;
+
+    let restoredAnything = false;
+
+    if (wasConfigCorrupt || missingBlogName) {
+      cfg.name = seedCfg.name || 'SHEESH!';
+      brandingObj.siteTitle = cfg.name;
+      if (!cfg.description && seedCfg.description) cfg.description = seedCfg.description;
+      restoredAnything = true;
+    }
+
+    if (!cfg.githubRepo && seedCfg.githubRepo) {
+      cfg.githubRepo = seedCfg.githubRepo;
+      cfg.githubBranch = cfg.githubBranch || seedCfg.githubBranch || 'main';
+      if (!cfg.blogPath && seedCfg.blogPath) cfg.blogPath = seedCfg.blogPath;
+      if (!cfg.baseUrl && seedCfg.baseUrl) cfg.baseUrl = seedCfg.baseUrl;
+    }
+
+    if ((!Array.isArray(cfg.categories) || cfg.categories.length === 0) && Array.isArray(seedCfg.categories) && seedCfg.categories.length > 0) {
+      const delCatsLower = new Set((Array.isArray(cfg.deletedCategories) ? cfg.deletedCategories : []).map(c => String(c || '').trim().toLowerCase()));
+      cfg.categories = seedCfg.categories.filter(c => c && !delCatsLower.has(String(c).trim().toLowerCase()));
+      restoredAnything = true;
+    }
+
+    const seedAuthorObj = (Array.isArray(seedCfg.authors) && seedCfg.authors[0] && typeof seedCfg.authors[0] === 'object') ? seedCfg.authors[0] : {};
+    const seedAuthorName = String(seedCfg.defaultAuthor || seedAuthorObj.name || 'Andy').trim();
+    const seedAuthorAvatar = (typeof seedAuthorObj.avatar === 'string' && seedAuthorObj.avatar.startsWith('data:'))
+      ? seedAuthorObj.avatar
+      : ((typeof seedCfg.authorAvatar === 'string' && seedCfg.authorAvatar.startsWith('data:')) ? seedCfg.authorAvatar : '');
+
+    if (wasConfigCorrupt || missingAuthorName) {
+      cfg.defaultAuthor = seedAuthorName;
+      if (!Array.isArray(cfg.authors) || cfg.authors.length === 0) {
+        cfg.authors = [Object.assign({}, seedAuthorObj, { name: seedAuthorName })];
+      } else {
+        const first = (cfg.authors[0] && typeof cfg.authors[0] === 'object') ? cfg.authors[0] : { name: String(cfg.authors[0] || '') };
+        first.name = seedAuthorName;
+        cfg.authors[0] = first;
+      }
+      try { localStorage.setItem('cedar_active_author', seedAuthorName); } catch (_) {}
+      restoredAnything = true;
+    }
+
+    if ((wasConfigCorrupt || missingAuthorAvatar) && seedAuthorAvatar) {
+      if (!Array.isArray(cfg.authors) || cfg.authors.length === 0) {
+        cfg.authors = [Object.assign({}, seedAuthorObj, { name: cfg.defaultAuthor || seedAuthorName, avatar: seedAuthorAvatar })];
+      } else {
+        const first = (cfg.authors[0] && typeof cfg.authors[0] === 'object') ? cfg.authors[0] : { name: cfg.defaultAuthor || seedAuthorName };
+        first.avatar = seedAuthorAvatar;
+        cfg.authors[0] = first;
+      }
+      cfg.authorAvatar = seedAuthorAvatar;
+      setImageRegistryValue('media/authors/andy_avatar.gif', seedAuthorAvatar);
+      setImageRegistryValue('andy_avatar.gif', seedAuthorAvatar);
+      try {
+        if (window.CedarVirtualStorage && typeof window.CedarVirtualStorage.writeFile === 'function') {
+          await window.CedarVirtualStorage.writeFile('media/authors/andy_avatar.gif', seedAuthorAvatar);
+        }
+      } catch (_) {}
+      restoredAnything = true;
+    }
+
+    const seedBranding = (seedCfg.design && seedCfg.design.branding) || {};
+    const seedLogo = (typeof seedBranding.generalLogo === 'string' && seedBranding.generalLogo.startsWith('data:')) ? seedBranding.generalLogo : '';
+    if ((wasConfigCorrupt || missingLogo) && seedLogo) {
+      brandingObj.generalLogo = seedLogo;
+      brandingObj.originalLogo = seedLogo;
+      cfg.logo = seedLogo;
+      if (seedCfg.design && seedCfg.design.brandingMode) {
+        cfg.design.brandingMode = seedCfg.design.brandingMode;
+      }
+      if (seedBranding.logoScale) brandingObj.logoScale = seedBranding.logoScale;
+      if (seedCfg.design && seedCfg.design.masthead && seedCfg.design.masthead.elements && seedCfg.design.masthead.elements.logo) {
+        if (!cfg.design.masthead) cfg.design.masthead = Object.assign({}, seedCfg.design.masthead);
+        else if (cfg.design.masthead.elements && cfg.design.masthead.elements.logo) {
+          cfg.design.masthead.elements.logo.enabled = true;
+          cfg.design.masthead.elements.logo.scale = seedCfg.design.masthead.elements.logo.scale || 1.5;
+        }
+      }
+      setImageRegistryValue('branding/logo.png', seedLogo);
+      setImageRegistryValue('media/branding/logo.png', seedLogo);
+      try {
+        if (window.CedarVirtualStorage && typeof window.CedarVirtualStorage.writeFile === 'function') {
+          await window.CedarVirtualStorage.writeFile('media/branding/logo.png', seedLogo);
+        }
+      } catch (_) {}
+      restoredAnything = true;
+    }
+
+    if (!brandingObj.faviconExplicitlyRemoved && !brandingObj.tabLogo && typeof seedBranding.tabLogo === 'string' && seedBranding.tabLogo.startsWith('data:')) {
+      brandingObj.tabLogo = seedBranding.tabLogo;
+      setImageRegistryValue('branding/icon.png', seedBranding.tabLogo);
+      setImageRegistryValue('media/branding/icon.png', seedBranding.tabLogo);
+      restoredAnything = true;
+    }
+
+    if (!brandingObj.files && seedItems['branding:files']) {
+      const parsedSeedBrand = safeJsonParse(seedItems['branding:files'], null);
+      if (parsedSeedBrand && typeof parsedSeedBrand === 'object') {
+        brandingObj.files = Object.assign({}, parsedSeedBrand);
+        window.brandingFiles = Object.assign({}, parsedSeedBrand);
+        try { localStorage.setItem('cedar_branding_files_v1', JSON.stringify(parsedSeedBrand)); } catch (_) {}
+      }
+    }
+
+    // Backfill author metadata on any posts/drafts whose author was wiped to default/blank
+    const restoredAuthorName = String(cfg.defaultAuthor || seedAuthorName || 'Andy').trim();
+    const restoredAvatar = (Array.isArray(cfg.authors) && cfg.authors[0] && cfg.authors[0].avatar) || cfg.authorAvatar || '';
+    const draftsList = (window.CedarStore && typeof window.CedarStore.getAllDrafts === 'function')
+      ? window.CedarStore.getAllDrafts()
+      : (Array.isArray(window.drafts) ? window.drafts : []);
+    for (const d of draftsList) {
+      if (!d || d.type === 'page') continue;
+      const dAuth = String(d.authorName || d.author || '').trim();
+      if (!dAuth || dAuth === 'Cedar Staff' || dAuth === 'Cedar' || dAuth === 'Author') {
+        d.authorName = restoredAuthorName;
+        d.author = restoredAuthorName;
+        d.authors = [restoredAuthorName];
+        if (restoredAvatar) d.authorAvatar = restoredAvatar;
+        restoredAnything = true;
+      } else if (restoredAvatar && (!d.authorAvatar || !String(d.authorAvatar).startsWith('data:'))) {
+        d.authorAvatar = restoredAvatar;
+      }
+    }
+
+    if (restoredAnything) {
+      configSyncBlockedDueToCorruption = false;
+    }
+    return restoredAnything;
+  }
+
   let isHealingCloudImages = false;
   async function healMissingCloudPostImages(expectedUserId) {
     if (isHealingCloudImages || !expectedUserId) return;
     if (!currentUser || String(currentUser.id) !== expectedUserId || loadedWorkspaceUserId !== expectedUserId) return;
     if (typeof window.resolveMediaBlob !== 'function') return;
 
+    const isMonkeyMan = Boolean(
+      currentUser &&
+      !currentUser.isAdmin &&
+      String(currentUser.username || '').trim().toLowerCase() === 'monkey_man'
+    );
+
     const draftsArr = Array.isArray(window.drafts) ? window.drafts : [];
     const missingItems = [];
     const seenNames = new Set();
 
+    const addMissingCandidate = (cleanFn, im, post) => {
+      if (!cleanFn) return;
+      const key = cleanFn.toLowerCase();
+      if (seenNames.has(key)) return;
+      seenNames.add(key);
+      missingItems.push({ cleanFn, im, post });
+    };
+
     for (const post of draftsArr) {
-      if (!post || !Array.isArray(post.images)) continue;
-      for (const im of post.images) {
-        if (!im || typeof im !== 'object' || !im.filename) continue;
-        const hasData = Boolean(
-          (typeof im.dataUrl === 'string' && im.dataUrl.startsWith('data:')) ||
-          (typeof im.src === 'string' && im.src.startsWith('data:'))
-        );
-        if (hasData) continue;
-        const cleanFn = String(im.filename).split('/').pop().split('\\').pop().split('?')[0];
+      if (!post) continue;
+      const imgByLower = new Map();
+      if (Array.isArray(post.images)) {
+        for (const im of post.images) {
+          if (!im || typeof im !== 'object' || !im.filename) continue;
+          const cleanFn = String(im.filename).split('/').pop().split('\\').pop().split('?')[0];
+          if (!cleanFn) continue;
+          imgByLower.set(cleanFn.toLowerCase(), im);
+          const hasData = Boolean(
+            (typeof im.dataUrl === 'string' && im.dataUrl.startsWith('data:')) ||
+            (typeof im.src === 'string' && im.src.startsWith('data:'))
+          );
+          if (!hasData) {
+            addMissingCandidate(cleanFn, im, post);
+          }
+        }
+      }
+
+      // Also detect image references inside prose/markdown/coverImage missing from post.images
+      const refs = [];
+      if (typeof post.coverImage === 'string') refs.push(post.coverImage);
+      if (typeof post.featuredImage === 'string') refs.push(post.featuredImage);
+      const htmlAndMd = `${post.proseHtml || ''}\n${post.markdown || ''}`;
+      const re = /(?:\/blog\/images\/|data-img-name=["'])([a-zA-Z0-9_.-]+\.(?:webp|png|jpe?g|gif|svg|avif))/gi;
+      let m;
+      while ((m = re.exec(htmlAndMd)) !== null) {
+        if (m[1]) refs.push(m[1]);
+      }
+      for (const r of refs) {
+        const cleanFn = extractMediaFilename(r);
         if (!cleanFn) continue;
-        const key = cleanFn.toLowerCase();
-        if (!seenNames.has(key)) {
-          seenNames.add(key);
-          missingItems.push({ cleanFn, im, post });
+        if (!imgByLower.has(cleanFn.toLowerCase())) {
+          const newIm = {
+            filename: cleanFn,
+            relativePath: `/blog/images/${cleanFn}`,
+            src: `/blog/images/${cleanFn}`
+          };
+          if (!Array.isArray(post.images)) post.images = [];
+          post.images.push(newIm);
+          imgByLower.set(cleanFn.toLowerCase(), newIm);
+          addMissingCandidate(cleanFn, newIm, post);
         }
       }
     }
@@ -2217,6 +2754,7 @@
     if (missingItems.length === 0) return;
     isHealingCloudImages = true;
     let recoveredCount = 0;
+    let seedLookupMap = null;
 
     try {
       let nextIdx = 0;
@@ -2226,8 +2764,47 @@
           if (!currentUser || String(currentUser.id) !== expectedUserId || loadedWorkspaceUserId !== expectedUserId) return;
           const item = missingItems[nextIdx++];
           try {
+            let bData = '';
             const blob = await window.resolveMediaBlob(item.cleanFn, item.im);
             if (blob instanceof Blob && blob.size > 0) {
+              bData = await readBlobAsDataUrl(blob);
+            }
+            if ((!bData || !bData.startsWith('data:')) && isMonkeyMan) {
+              if (!seedLookupMap) {
+                const seedItems = await getAdminCedarSeedDecodedItems().catch(() => null);
+                seedLookupMap = collectSeedImageLookup(seedItems);
+              }
+              const seedData = seedLookupMap.get(item.cleanFn.toLowerCase());
+              if (seedData && seedData.startsWith('data:')) {
+                bData = seedData;
+                try {
+                  if (window.CedarVirtualStorage && typeof window.CedarVirtualStorage.writeFile === 'function') {
+                    await window.CedarVirtualStorage.writeFile(`blog/images/${item.cleanFn}`, bData);
+                  }
+                } catch (_) {}
+              }
+            }
+            if (bData && bData.startsWith('data:')) {
+              item.im.dataUrl = bData;
+              item.im.src = bData;
+              if (blob instanceof Blob && blob.size > 0) {
+                item.im.blob = blob;
+              }
+              setImageRegistryValue(item.cleanFn, bData);
+              setImageRegistryValue(`/blog/images/${item.cleanFn}`, bData);
+              setImageRegistryValue(`blog/images/${item.cleanFn}`, bData);
+              // Patch matching entries across all posts
+              for (const d of draftsArr) {
+                if (!d || !Array.isArray(d.images)) continue;
+                for (const dim of d.images) {
+                  if (!dim || typeof dim !== 'object' || !dim.filename) continue;
+                  const dfn = String(dim.filename).split('/').pop().split('\\').pop().split('?')[0].toLowerCase();
+                  if (dfn === item.cleanFn.toLowerCase() && (!dim.dataUrl || !String(dim.dataUrl).startsWith('data:'))) {
+                    dim.dataUrl = bData;
+                    dim.src = bData;
+                  }
+                }
+              }
               recoveredCount++;
             }
           } catch (_) {}
@@ -2238,6 +2815,12 @@
         if (typeof window.renderDerivedMediaLibrary === 'function') {
           try { window.renderDerivedMediaLibrary(); } catch (_) {}
         }
+        if (typeof window.renderDashboard === 'function') {
+          try { window.renderDashboard(); } catch (_) {}
+        }
+        if (typeof window.renderHomeDashboard === 'function') {
+          try { window.renderHomeDashboard(); } catch (_) {}
+        }
         if (window.currentView === 'editor' && typeof window.hydrateCanvasImages === 'function') {
           try {
             const canvasProse = document.getElementById('rich-canvas-prose');
@@ -2247,8 +2830,11 @@
         if (typeof window.updateAllPreviewFrames === 'function') {
           try { window.updateAllPreviewFrames(); } catch (_) {}
         }
-        // Persist the healed dataUrls back into Sheesh Cloud so future logins are instant
-        await pushCedarToCloud({ deltaOnly: true });
+        if (isPushingToCloud) {
+          scheduleAutoSync(250);
+        } else {
+          await pushCedarToCloud({ deltaOnly: true });
+        }
       }
     } finally {
       isHealingCloudImages = false;
@@ -2276,8 +2862,11 @@
         lastServerUpdatedAt = Math.max(lastServerUpdatedAt, Number(res.updatedAt));
       }
       const rawItems = (res && res.items) ? res.items : {};
-      let items = decodeChunkedItems(rawItems);
+      const decoded = decodeChunkedItemsWithDiagnostics(rawItems);
+      let items = decoded.items;
+      let corruptKeys = decoded.corruptKeys;
       let keys = Object.keys(items);
+      configSyncBlockedDueToCorruption = false;
 
       // Suppress FTUE wizard for authenticated cloud users
       try {
@@ -2346,12 +2935,23 @@
         return;
       }
 
-      // 1. Clear stale local in-memory imageRegistry & restore Media Blobs from cloud
+      // 1. Clear stale local in-memory imageRegistry & restore Media Blobs and decoupled Assets from cloud
       ensureImageRegistryMap();
       try { window.imageRegistry.clear(); } catch (_) {}
+      const pulledKeysSet = new Set(keys);
       for (const k of keys) {
+        if (k.startsWith('asset:')) {
+          const assetData = items[k];
+          if (typeof assetData === 'string' && assetData.startsWith('data:')) {
+            lastSyncedFingerprints.set(k, assetData);
+          }
+          continue;
+        }
         if (k.startsWith('media:')) {
-          const mediaPath = k.slice('media:'.length);
+          const rawMediaPath = k.slice('media:'.length);
+          const mediaPath = rawMediaPath.startsWith('img/')
+            ? `blog/images/${rawMediaPath.slice(4)}`
+            : rawMediaPath;
           const dataUrl = items[k];
           if (mediaPath && typeof dataUrl === 'string' && dataUrl.startsWith('data:')) {
             setImageRegistryValue(mediaPath, dataUrl);
@@ -2393,9 +2993,11 @@
       }
 
       // 3. Restore Project Config & Theme (Cloud is 100% authoritative over local cache)
+      let wasConfigCorrupt = corruptKeys.has('config:main');
       if (items['config:main']) {
         const parsedCfg = safeJsonParse(items['config:main'], null);
         if (parsedCfg && typeof parsedCfg === 'object') {
+          applyCloudAssetsToConfig(parsedCfg, items);
           const localCfg = window.projectConfig || {};
           const preservedGithubToken = localCfg.githubToken || '';
           const baseDefaultCfg = (typeof window.getDefaultProjectConfig === 'function')
@@ -2528,8 +3130,27 @@
           } catch (_) {}
 
           lastSyncedFingerprints.set('config:main', items['config:main']);
+        } else {
+          wasConfigCorrupt = true;
+          configSyncBlockedDueToCorruption = true;
+          console.warn('[SheeshCloud] config:main JSON was invalid/corrupt; blocking config overwrite.');
+          window.projectConfig = (typeof window.getDefaultProjectConfig === 'function')
+            ? window.getDefaultProjectConfig()
+            : {
+                siteTitle: 'My Cedar Site',
+                siteSubtitle: '',
+                authorName: '',
+                accentColor: '#6366f1',
+                themeMode: 'dark',
+                bgColor: '',
+                categories: [],
+                activityLog: []
+              };
         }
       } else {
+        if (wasConfigCorrupt) {
+          configSyncBlockedDueToCorruption = true;
+        }
         window.projectConfig = (typeof window.getDefaultProjectConfig === 'function')
           ? window.getDefaultProjectConfig()
           : {
@@ -2558,18 +3179,37 @@
             if (Array.isArray(p.images)) {
               for (const im of p.images) {
                 if (!im || typeof im !== 'object') continue;
-                if (!im.dataUrl && im.src && String(im.src).startsWith('data:')) {
+                // Strip any dead ephemeral blob: URLs so they never block media hydration
+                if (typeof im.dataUrl === 'string' && im.dataUrl.startsWith('blob:')) {
+                  delete im.dataUrl;
+                }
+                if (typeof im.src === 'string' && im.src.startsWith('blob:')) {
+                  im.src = im.relativePath || (im.filename ? `/blog/images/${im.filename}` : '');
+                  if (!im.src) delete im.src;
+                }
+                if (typeof im.dataUrl === 'string' && im.dataUrl.startsWith('__cloudMedia:') && im.dataUrl.endsWith('__')) {
+                  const mediaKey = im.dataUrl.slice('__cloudMedia:'.length, -2);
+                  const resolvedCloudData = (typeof items[mediaKey] === 'string' && items[mediaKey].startsWith('data:'))
+                    ? items[mediaKey]
+                    : '';
+                  if (resolvedCloudData) {
+                    im.dataUrl = resolvedCloudData;
+                  } else {
+                    delete im.dataUrl;
+                  }
+                }
+                if ((!im.dataUrl || !String(im.dataUrl).startsWith('data:')) && im.src && String(im.src).startsWith('data:')) {
                   im.dataUrl = im.src;
                 }
-                if (!im.dataUrl) {
+                if (!im.dataUrl || !String(im.dataUrl).startsWith('data:')) {
                   const regData = getImageRegistryValue(im.relativePath)
                     || getImageRegistryValue(im.savedRelPath)
                     || getImageRegistryValue(im.filename)
                     || getImageRegistryValue(im.id)
                     || getImageRegistryValue(im.name);
-                  if (regData) im.dataUrl = regData;
+                  if (regData && regData.startsWith('data:')) im.dataUrl = regData;
                 }
-                if (im.dataUrl && !im.src) {
+                if (im.dataUrl && String(im.dataUrl).startsWith('data:') && (!im.src || !String(im.src).startsWith('data:'))) {
                   im.src = im.dataUrl;
                 }
                 if (im.dataUrl && String(im.dataUrl).startsWith('data:')) {
@@ -2647,6 +3287,14 @@
       } else {
         window.drafts = orderedPosts;
       }
+
+      // Surgical non-destructive restoration if @monkey_man's blog name/author/logo/avatar were wiped
+      let identityRestored = false;
+      if (isMonkeyMan) {
+        identityRestored = await restoreMonkeyManIdentityFromSeedIfMissing(items, wasConfigCorrupt);
+        if (!currentUser || String(currentUser.id) !== targetUid) return;
+      }
+
       if (window.currentDraft && window.currentDraft.id && window.CedarStore && typeof window.CedarStore.get === 'function') {
         const prevCur = window.currentDraft;
         const refreshedCur = window.CedarStore.get(prevCur.id);
@@ -2684,14 +3332,22 @@
       rerenderAllCedarViews();
       cancelAllPendingSyncTimers();
       setActiveWorkspaceOwner(targetUid);
-      snapshotCedarFingerprints();
-
-      // Background self-heal: recover any older post images that were stored in cloud without dataUrl
-      healMissingCloudPostImages(targetUid).catch(() => {});
+      snapshotCedarFingerprints(pulledKeysSet);
 
       localStorage.setItem(STORAGE_KEY_LAST_SYNC, String(Date.now()));
       updateGlobalIndicators('Synced');
       renderModalState();
+
+      // Release pull lock before persisting any restored identity or healed media back to D1
+      isPullingFromCloud = false;
+
+      if (identityRestored) {
+        await pushCedarToCloud({ deltaOnly: true });
+        showTopBrowserPopup("Restored SHEESH! blog name, logo, and Andy's profile!", true);
+      }
+
+      // Background self-heal: recover any older post images that were stored in cloud without dataUrl
+      healMissingCloudPostImages(targetUid).catch(() => {});
     } catch (err) {
       console.warn('[SheeshCloud] Pull notice:', err);
     } finally {

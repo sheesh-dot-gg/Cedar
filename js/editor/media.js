@@ -1798,8 +1798,8 @@
           if (blob) {
             img.blob = blob;
             img.objectUrl = URL.createObjectURL(blob);
-            if (!img.dataUrl || !img.dataUrl.startsWith('data:')) {
-              img.dataUrl = img.objectUrl;
+            if (!img.dataUrl || !String(img.dataUrl).startsWith('data:')) {
+              delete img.dataUrl;
               const reader = new FileReader();
               reader.onloadend = () => {
                 if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
@@ -1808,12 +1808,13 @@
               };
               reader.readAsDataURL(blob);
             }
-            if (imgEl) imgEl.src = img.dataUrl || img.objectUrl;
+            if (imgEl) imgEl.src = (img.dataUrl && String(img.dataUrl).startsWith('data:')) ? img.dataUrl : img.objectUrl;
           }
         }).catch(() => {});
       };
 
-      if (!src || (!src.startsWith('data:') && !src.startsWith('blob:'))) {
+      const isDeadEditorBlob = Boolean(src && src.startsWith('blob:') && !(img.blob instanceof Blob));
+      if (!src || isDeadEditorBlob || (!src.startsWith('data:') && !src.startsWith('blob:'))) {
         hydratePopupThumb();
       } else if (imgEl) {
         imgEl.addEventListener('error', () => {

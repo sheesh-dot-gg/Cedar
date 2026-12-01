@@ -3246,7 +3246,7 @@
         } catch (quotaErr2) {
           if (slimConfig.design && slimConfig.design.branding) {
             if (typeof slimConfig.design.branding.generalLogo === 'string' && slimConfig.design.branding.generalLogo.startsWith('data:')) {
-              slimConfig.design.branding.generalLogo = '';
+              slimConfig.design.branding.generalLogo = 'media/branding/logo.png';
             }
           }
           localStorage.setItem(STORAGE_KEY_PROJECT, JSON.stringify(slimConfig));

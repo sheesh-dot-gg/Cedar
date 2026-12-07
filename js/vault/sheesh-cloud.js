@@ -314,7 +314,7 @@
     safeCall(window.renderDashboard);
     safeCall(window.renderDerivedMediaLibrary);
     safeCall(window.renderStaticPages);
-    safeCall(window.renderHomeDashboard);
+    safeCall(window.renderHomeActivityStream);
     safeCall(window.updateAllPreviewFrames);
   }
 
@@ -2524,12 +2524,14 @@
     const rawName = String(cfg.name || '').trim();
     const missingBlogName = !rawName || rawName === 'Cedar' || rawName === 'My Cedar Site' || rawName === 'My Blog Slice';
 
+    const isGenericAuthor = (n) => {
+      const s = String(n || '').trim().toLowerCase();
+      return !s || s === 'cedar staff' || s === 'cedar' || s === 'author';
+    };
     const rawAuthor = String(cfg.defaultAuthor || '').trim();
-    const hasRealAuthorInList = Array.isArray(cfg.authors) && cfg.authors.some(a => {
-      const n = String((a && typeof a === 'object' ? a.name : a) || '').trim();
-      return n && n !== 'Cedar Staff' && n !== 'Cedar' && n !== 'Author';
-    });
-    const missingAuthorName = (!rawAuthor || rawAuthor === 'Cedar Staff' || rawAuthor === 'Cedar' || rawAuthor === 'Author') && !hasRealAuthorInList;
+    const hasGenericAuthorInList = Array.isArray(cfg.authors) && cfg.authors.some(a => isGenericAuthor(a && typeof a === 'object' ? a.name : a));
+    const hasRealAuthorInList = Array.isArray(cfg.authors) && cfg.authors.some(a => !isGenericAuthor(a && typeof a === 'object' ? a.name : a));
+    const missingAuthorName = isGenericAuthor(rawAuthor) || hasGenericAuthorInList || !hasRealAuthorInList;
 
     if (!cfg.design || typeof cfg.design !== 'object') cfg.design = {};
     if (!cfg.design.branding || typeof cfg.design.branding !== 'object') cfg.design.branding = {};
@@ -2537,9 +2539,11 @@
     const hasLogo = typeof brandingObj.generalLogo === 'string' && brandingObj.generalLogo.startsWith('data:image/');
     const missingLogo = !brandingObj.logoExplicitlyRemoved && !hasLogo;
 
-    const primaryAuthorObj = (Array.isArray(cfg.authors) && cfg.authors[0] && typeof cfg.authors[0] === 'object') ? cfg.authors[0] : null;
-    const primaryAv = (primaryAuthorObj && primaryAuthorObj.avatar) || '';
-    const hasAvatar = (typeof primaryAv === 'string' && primaryAv.startsWith('data:image/'))
+    const realAuthorObj = Array.isArray(cfg.authors)
+      ? cfg.authors.find(a => a && typeof a === 'object' && !isGenericAuthor(a.name))
+      : null;
+    const realAuthorAv = (realAuthorObj && realAuthorObj.avatar) || '';
+    const hasAvatar = (typeof realAuthorAv === 'string' && realAuthorAv.startsWith('data:image/'))
       || (typeof cfg.authorAvatar === 'string' && cfg.authorAvatar.startsWith('data:image/'));
     const missingAuthorAvatar = !cfg.authorAvatarExplicitlyRemoved && !hasAvatar;
 
@@ -2582,13 +2586,19 @@
 
     if (wasConfigCorrupt || missingAuthorName) {
       cfg.defaultAuthor = seedAuthorName;
-      if (!Array.isArray(cfg.authors) || cfg.authors.length === 0) {
-        cfg.authors = [Object.assign({}, seedAuthorObj, { name: seedAuthorName })];
+      const filteredAuthors = (Array.isArray(cfg.authors) ? cfg.authors : [])
+        .map(a => (a && typeof a === 'object' ? a : { name: String(a || '').trim() }))
+        .filter(a => !isGenericAuthor(a.name));
+      const existingRealIdx = filteredAuthors.findIndex(a => String(a.name || '').trim().toLowerCase() === seedAuthorName.toLowerCase());
+      if (existingRealIdx > 0) {
+        const [matched] = filteredAuthors.splice(existingRealIdx, 1);
+        filteredAuthors.unshift(Object.assign({}, seedAuthorObj, matched, { name: seedAuthorName }));
+      } else if (existingRealIdx === 0) {
+        filteredAuthors[0] = Object.assign({}, seedAuthorObj, filteredAuthors[0], { name: seedAuthorName });
       } else {
-        const first = (cfg.authors[0] && typeof cfg.authors[0] === 'object') ? cfg.authors[0] : { name: String(cfg.authors[0] || '') };
-        first.name = seedAuthorName;
-        cfg.authors[0] = first;
+        filteredAuthors.unshift(Object.assign({}, seedAuthorObj, { name: seedAuthorName }));
       }
+      cfg.authors = filteredAuthors;
       try { localStorage.setItem('cedar_active_author', seedAuthorName); } catch (_) {}
       restoredAnything = true;
     }
@@ -2597,9 +2607,11 @@
       if (!Array.isArray(cfg.authors) || cfg.authors.length === 0) {
         cfg.authors = [Object.assign({}, seedAuthorObj, { name: cfg.defaultAuthor || seedAuthorName, avatar: seedAuthorAvatar })];
       } else {
-        const first = (cfg.authors[0] && typeof cfg.authors[0] === 'object') ? cfg.authors[0] : { name: cfg.defaultAuthor || seedAuthorName };
+        const targetIdx = cfg.authors.findIndex(a => a && typeof a === 'object' && !isGenericAuthor(a.name));
+        const idx = targetIdx >= 0 ? targetIdx : 0;
+        const first = (cfg.authors[idx] && typeof cfg.authors[idx] === 'object') ? cfg.authors[idx] : { name: cfg.defaultAuthor || seedAuthorName };
         first.avatar = seedAuthorAvatar;
-        cfg.authors[0] = first;
+        cfg.authors[idx] = first;
       }
       cfg.authorAvatar = seedAuthorAvatar;
       setImageRegistryValue('media/authors/andy_avatar.gif', seedAuthorAvatar);
@@ -2681,6 +2693,293 @@
     return restoredAnything;
   }
 
+  async function recoverMonkeyManWorkspaceFromLiveBlog(pulledItems, orderedPosts) {
+    const MONKEY_MAN_LIVE_RECOVERY_REV = 16;
+    const REQUIRED_LIVE_POST_IDS = [
+      'post_1795808337017_z2n6d3',
+      'post_1795201632995_d40fjk',
+      'post_1794863983079_bpsgr3',
+      'post_1794791940237_kzap9d',
+      'post_1794513788584_r3xi4g'
+    ];
+    const STALE_NOV6_ITEM_IDS = new Set([
+      'post_1793071530225_n8cgje',
+      'page_cat_interviews',
+      'page_cat_software',
+      'page_cat_modding'
+    ]);
+
+    const cfg = (window.projectConfig && typeof window.projectConfig === 'object') ? window.projectConfig : {};
+    if (Number(cfg.monkeyManLiveRecoveryRev || 0) >= MONKEY_MAN_LIVE_RECOVERY_REV) {
+      return { recovered: false, posts: orderedPosts };
+    }
+
+    const postsArr = Array.isArray(orderedPosts) ? orderedPosts : [];
+    const existingIds = new Set(postsArr.filter(p => p && p.id).map(p => String(p.id)));
+    const existingDelIds = new Set((Array.isArray(cfg.deletedDraftIds) ? cfg.deletedDraftIds : []).map(String));
+
+    const missingRequiredPost = REQUIRED_LIVE_POST_IDS.some(id => !existingIds.has(id) && !existingDelIds.has(id));
+    const hasStaleSeedItems = postsArr.some(p => p && p.id && STALE_NOV6_ITEM_IDS.has(String(p.id)));
+    const isStaleSeedConfig = cfg.lastUpdated === '2026-11-07T02:39:31.159Z';
+
+    if (postsArr.length > 0 && !missingRequiredPost && !hasStaleSeedItems && !isStaleSeedConfig) {
+      return { recovered: false, posts: orderedPosts };
+    }
+
+    let liveData = null;
+    try {
+      const resp = await fetch(`https://sheesh.gg/blog/site-data.js?t=${Date.now()}`, { cache: 'no-store' });
+      if (!resp || !resp.ok) return { recovered: false, posts: orderedPosts };
+      const rawText = await resp.text();
+      const match = rawText.match(/window\.__CEDAR_STATIC_DATA__\s*=\s*(\{[\s\S]*\});?/);
+      if (!match || !match[1]) return { recovered: false, posts: orderedPosts };
+      liveData = safeJsonParse(match[1].replace(/;\s*$/, ''), null);
+    } catch (_) {
+      return { recovered: false, posts: orderedPosts };
+    }
+
+    if (!liveData || typeof liveData !== 'object' || !liveData.project || !Array.isArray(liveData.drafts) || liveData.drafts.length === 0) {
+      return { recovered: false, posts: orderedPosts };
+    }
+
+    // Collect existing cached media dataUrls by lowercased basename so already-synced binary images are preserved
+    const cachedMediaByBasename = new Map();
+    const recordDataUrl = (nameRef, dataUrl) => {
+      if (!nameRef || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) return;
+      const base = String(nameRef).split('/').pop().split('\\').pop().split('?')[0].trim().toLowerCase();
+      if (base && !cachedMediaByBasename.has(base)) {
+        cachedMediaByBasename.set(base, dataUrl);
+      }
+    };
+    if (pulledItems && typeof pulledItems === 'object') {
+      for (const [k, v] of Object.entries(pulledItems)) {
+        if (k.startsWith('media:') && typeof v === 'string' && v.startsWith('data:')) {
+          recordDataUrl(k.slice('media:'.length), v);
+        }
+      }
+    }
+    if (window.imageRegistry instanceof Map) {
+      for (const [k, v] of window.imageRegistry.entries()) {
+        const dUrl = extractRegistryDataUrl(v);
+        if (dUrl && dUrl.startsWith('data:')) recordDataUrl(k, dUrl);
+      }
+    }
+    for (const p of postsArr) {
+      if (!p || !Array.isArray(p.images)) continue;
+      for (const im of p.images) {
+        if (!im || typeof im !== 'object') continue;
+        const dUrl = (typeof im.dataUrl === 'string' && im.dataUrl.startsWith('data:'))
+          ? im.dataUrl
+          : ((typeof im.src === 'string' && im.src.startsWith('data:')) ? im.src : '');
+        if (dUrl) {
+          if (im.filename) recordDataUrl(im.filename, dUrl);
+          if (im.relativePath) recordDataUrl(im.relativePath, dUrl);
+        }
+      }
+    }
+
+    const liveProj = liveData.project;
+    const preservedGithubToken = cfg.githubToken || '';
+    const existingRawName = String(cfg.name || '').trim();
+    const keepSiteName = (existingRawName && existingRawName !== 'Cedar' && existingRawName !== 'My Cedar Site' && existingRawName !== 'My Blog Slice')
+      ? existingRawName
+      : 'SHEESH!';
+
+    const isGenericAuthor = (n) => {
+      const s = String(n || '').trim().toLowerCase();
+      return !s || s === 'cedar staff' || s === 'cedar' || s === 'author';
+    };
+    const existingDefaultAuthor = !isGenericAuthor(cfg.defaultAuthor) ? String(cfg.defaultAuthor).trim() : '';
+    const existingRealAuthors = (Array.isArray(cfg.authors) ? cfg.authors : [])
+      .map(a => (a && typeof a === 'object' ? a : { name: String(a || '').trim() }))
+      .filter(a => !isGenericAuthor(a.name));
+    const existingBranding = (cfg.design && cfg.design.branding && typeof cfg.design.branding === 'object') ? cfg.design.branding : {};
+    const liveDesign = (liveProj.design && typeof liveProj.design === 'object') ? safeJsonParse(JSON.stringify(liveProj.design), {}) : {};
+    const mergedDesign = Object.assign({}, (cfg.design && typeof cfg.design === 'object') ? cfg.design : {}, liveDesign || {});
+    mergedDesign.branding = Object.assign({}, existingBranding, (liveDesign && liveDesign.branding) || {});
+    mergedDesign.branding.siteTitle = keepSiteName;
+    if (typeof existingBranding.generalLogo === 'string' && existingBranding.generalLogo.startsWith('data:')) {
+      mergedDesign.branding.generalLogo = existingBranding.generalLogo;
+    }
+    if (typeof existingBranding.originalLogo === 'string' && existingBranding.originalLogo.startsWith('data:')) {
+      mergedDesign.branding.originalLogo = existingBranding.originalLogo;
+    }
+    if (typeof existingBranding.tabLogo === 'string' && existingBranding.tabLogo.startsWith('data:')) {
+      mergedDesign.branding.tabLogo = existingBranding.tabLogo;
+    } else if (liveDesign && liveDesign.branding && typeof liveDesign.branding.tabLogo === 'string' && liveDesign.branding.tabLogo.startsWith('data:')) {
+      mergedDesign.branding.tabLogo = liveDesign.branding.tabLogo;
+    }
+    if (existingBranding.files) {
+      mergedDesign.branding.files = existingBranding.files;
+    }
+    if (existingBranding.logoScale) {
+      mergedDesign.branding.logoScale = existingBranding.logoScale;
+    }
+
+    const liveCats = Array.isArray(liveProj.categories) && liveProj.categories.length > 0
+      ? liveProj.categories.slice()
+      : ['Vibes', 'Games'];
+    const liveCatsLower = new Set(liveCats.map(c => String(c || '').trim().toLowerCase()).filter(Boolean));
+
+    const mergedDelCatsSet = new Set();
+    []
+      .concat(Array.isArray(cfg.deletedCategories) ? cfg.deletedCategories : [])
+      .concat(Array.isArray(liveProj.deletedCategories) ? liveProj.deletedCategories : [])
+      .concat(['Modding', 'Interviews', 'Software'])
+      .forEach(dc => {
+        const clean = String(dc || '').trim();
+        if (clean && !liveCatsLower.has(clean.toLowerCase())) {
+          mergedDelCatsSet.add(clean);
+        }
+      });
+
+    const liveDelIdsList = Array.isArray(liveProj.deletedDraftIds) ? liveProj.deletedDraftIds.map(String) : [];
+    const mergedDelIds = Array.from(new Set([
+      ...Array.from(existingDelIds),
+      ...liveDelIdsList,
+      ...Array.from(STALE_NOV6_ITEM_IDS)
+    ]));
+    const liveDraftIdsSet = new Set(liveData.drafts.filter(d => d && d.id).map(d => String(d.id)));
+    const effectiveDelIds = mergedDelIds.filter(id => !liveDraftIdsSet.has(id));
+    const effectiveDelIdsSet = new Set(effectiveDelIds);
+
+    const mergedDelSlugs = Array.from(new Set([
+      ...(Array.isArray(cfg.deletedSlugs) ? cfg.deletedSlugs : []),
+      ...(Array.isArray(liveProj.deletedSlugs) ? liveProj.deletedSlugs : [])
+    ].filter(Boolean)));
+
+    let mergedMilestones = Array.isArray(cfg.milestones) ? cfg.milestones.slice() : [];
+    if (mergedMilestones.length === 0) {
+      try {
+        const seedItems = await getAdminCedarSeedDecodedItems();
+        if (seedItems && seedItems['config:main']) {
+          const seedCfg = safeJsonParse(seedItems['config:main'], null);
+          if (seedCfg && Array.isArray(seedCfg.milestones) && seedCfg.milestones.length > 0) {
+            mergedMilestones = seedCfg.milestones.slice();
+          }
+        }
+      } catch (_) {}
+    }
+
+    // Keep only milestone entries in activityLog so home.js cleanly synthesizes all 9 posts + Vibes/Games categories
+    const milestoneLogEntries = (Array.isArray(cfg.activityLog) ? cfg.activityLog : [])
+      .filter(a => a && a.type === 'milestone');
+
+    const baseDefaultCfg = (typeof window.getDefaultProjectConfig === 'function') ? window.getDefaultProjectConfig() : {};
+    const nextCfg = Object.assign({}, baseDefaultCfg, cfg, {
+      name: keepSiteName,
+      subtitle: liveProj.subtitle !== undefined ? liveProj.subtitle : (cfg.subtitle || ''),
+      description: liveProj.description || cfg.description || '',
+      blogPath: liveProj.blogPath || cfg.blogPath || 'blog',
+      baseUrl: liveProj.baseUrl || cfg.baseUrl || '/blog/',
+      rssEnabled: typeof liveProj.rssEnabled === 'boolean' ? liveProj.rssEnabled : Boolean(cfg.rssEnabled),
+      layoutOverride: typeof liveProj.layoutOverride === 'boolean' ? liveProj.layoutOverride : Boolean(cfg.layoutOverride),
+      sanitizeImages: liveProj.sanitizeImages !== false,
+      mediaPreferences: Object.assign({}, cfg.mediaPreferences || {}, liveProj.mediaPreferences || {}),
+      defaultAuthor: existingDefaultAuthor || 'Andy',
+      authors: existingRealAuthors.length > 0 ? existingRealAuthors : [{ name: existingDefaultAuthor || 'Andy', avatar: cfg.authorAvatar || '', bio: '', joinDate: '2026-07-26', retired: false }],
+      categories: liveCats,
+      deletedCategories: Array.from(mergedDelCatsSet),
+      renamedCategories: Object.assign({}, cfg.renamedCategories || {}, liveProj.renamedCategories || {}),
+      deletedDraftIds: effectiveDelIds,
+      deletedSlugs: mergedDelSlugs,
+      milestones: mergedMilestones,
+      activityLog: milestoneLogEntries,
+      design: mergedDesign,
+      githubRepo: liveProj.githubRepo || cfg.githubRepo || 'sheeshfr/blog',
+      githubBranch: liveProj.githubBranch || cfg.githubBranch || 'main',
+      githubLastSyncedRev: Math.max(16, Number(liveProj.githubLastSyncedRev) || 0, Number(cfg.githubLastSyncedRev) || 0),
+      githubLastSyncedSha: liveProj.githubLastSyncedSha || cfg.githubLastSyncedSha || '',
+      githubLastSyncedTime: liveProj.githubLastSyncedTime || cfg.githubLastSyncedTime || '',
+      githubLastSyncedRepo: liveProj.githubLastSyncedRepo || cfg.githubLastSyncedRepo || liveProj.githubRepo || 'sheeshfr/blog',
+      vaultPath: '',
+      monkeyManLiveRecoveryRev: MONKEY_MAN_LIVE_RECOVERY_REV,
+      lastUpdated: Date.now()
+    });
+    if (preservedGithubToken) {
+      nextCfg.githubToken = preservedGithubToken;
+    }
+    window.projectConfig = nextCfg;
+
+    try {
+      localStorage.setItem('cedar_deleted_draft_ids', JSON.stringify(effectiveDelIds));
+      localStorage.setItem('cedar_deleted_categories', JSON.stringify(nextCfg.deletedCategories));
+      localStorage.setItem('cedar_deleted_slugs', JSON.stringify(mergedDelSlugs));
+      localStorage.setItem('cedar_milestones_v1', JSON.stringify(mergedMilestones));
+      localStorage.setItem('cedar_activity_log', JSON.stringify(milestoneLogEntries));
+    } catch (_) {}
+
+    const existingById = new Map();
+    for (const p of postsArr) {
+      if (p && p.id) existingById.set(String(p.id), p);
+    }
+
+    const mergedPosts = [];
+    const seenMergedIds = new Set();
+
+    for (const rawLive of liveData.drafts) {
+      const liveDraft = sanitizePostObject(rawLive);
+      if (!liveDraft || !liveDraft.id) continue;
+      const id = String(liveDraft.id);
+      if (effectiveDelIdsSet.has(id)) continue;
+
+      const existing = existingById.get(id);
+      const existingUpd = Number(existing && existing.updatedAt) || 0;
+      const liveUpd = Number(liveDraft.updatedAt) || 0;
+      const chosen = (existing && !isStaleSeedConfig && existingUpd > liveUpd) ? existing : liveDraft;
+
+      if (chosen.type !== 'page' && isGenericAuthor(chosen.authorName || chosen.author)) {
+        chosen.authorName = nextCfg.defaultAuthor || 'Andy';
+        chosen.author = chosen.authorName;
+        chosen.authors = [chosen.authorName];
+      }
+
+      if (!Array.isArray(chosen.images)) chosen.images = [];
+      const covRef = chosen.coverImage || chosen.featuredImage || '';
+      const covFn = extractMediaFilename(covRef);
+      if (covFn && !chosen.images.some(im => im && String(im.filename || '').split('/').pop().split('?')[0].toLowerCase() === covFn.toLowerCase())) {
+        chosen.images.unshift({
+          filename: covFn,
+          relativePath: covRef.startsWith('/') ? covRef : `/blog/images/${covFn}`,
+          src: covRef.startsWith('/') ? covRef : `/blog/images/${covFn}`
+        });
+      }
+
+      for (const im of chosen.images) {
+        if (!im || typeof im !== 'object') continue;
+        const fn = String(im.filename || im.relativePath || '').split('/').pop().split('\\').pop().split('?')[0].trim();
+        if (!fn) continue;
+        if (!im.filename) im.filename = fn;
+        const cachedDataUrl = cachedMediaByBasename.get(fn.toLowerCase());
+        if (cachedDataUrl && (!im.dataUrl || !String(im.dataUrl).startsWith('data:'))) {
+          im.dataUrl = cachedDataUrl;
+          im.src = cachedDataUrl;
+          setImageRegistryValue(fn, cachedDataUrl);
+          setImageRegistryValue(`/blog/images/${fn}`, cachedDataUrl);
+          setImageRegistryValue(`blog/images/${fn}`, cachedDataUrl);
+          if (im.relativePath) setImageRegistryValue(im.relativePath, cachedDataUrl);
+        }
+      }
+
+      mergedPosts.push(chosen);
+      seenMergedIds.add(id);
+    }
+
+    for (const p of postsArr) {
+      if (!p || !p.id) continue;
+      const id = String(p.id);
+      if (seenMergedIds.has(id) || effectiveDelIdsSet.has(id) || STALE_NOV6_ITEM_IDS.has(id)) continue;
+      if (p.isCategoryAggregate || id.startsWith('page_cat_')) {
+        const cName = String(p.categoryAggregate || p.title || '').trim().toLowerCase();
+        if (!liveCatsLower.has(cName)) continue;
+      }
+      mergedPosts.push(p);
+      seenMergedIds.add(id);
+    }
+
+    return { recovered: true, posts: mergedPosts };
+  }
+
   let isHealingCloudImages = false;
   async function healMissingCloudPostImages(expectedUserId) {
     if (isHealingCloudImages || !expectedUserId) return;
@@ -2729,7 +3028,7 @@
       if (typeof post.coverImage === 'string') refs.push(post.coverImage);
       if (typeof post.featuredImage === 'string') refs.push(post.featuredImage);
       const htmlAndMd = `${post.proseHtml || ''}\n${post.markdown || ''}`;
-      const re = /(?:\/blog\/images\/|data-img-name=["'])([a-zA-Z0-9_.-]+\.(?:webp|png|jpe?g|gif|svg|avif))/gi;
+      const re = /(?:\/blog\/images\/|\/blog\/published\/[^/"'\s)]+\/|data-img-name=["'])([a-zA-Z0-9_.-]+\.(?:webp|png|jpe?g|gif|svg|avif))/gi;
       let m;
       while ((m = re.exec(htmlAndMd)) !== null) {
         if (m[1]) refs.push(m[1]);
@@ -2740,8 +3039,8 @@
         if (!imgByLower.has(cleanFn.toLowerCase())) {
           const newIm = {
             filename: cleanFn,
-            relativePath: `/blog/images/${cleanFn}`,
-            src: `/blog/images/${cleanFn}`
+            relativePath: (typeof r === 'string' && r.startsWith('/')) ? r : `/blog/images/${cleanFn}`,
+            src: (typeof r === 'string' && r.startsWith('/')) ? r : `/blog/images/${cleanFn}`
           };
           if (!Array.isArray(post.images)) post.images = [];
           post.images.push(newIm);
@@ -2765,7 +3064,10 @@
           const item = missingItems[nextIdx++];
           try {
             let bData = '';
-            const blob = await window.resolveMediaBlob(item.cleanFn, item.im);
+            const resolveMeta = Object.assign({}, item.im, {
+              postSlug: (item.post && item.post.slug) || (item.im && item.im.postSlug) || ''
+            });
+            const blob = await window.resolveMediaBlob(item.cleanFn, resolveMeta);
             if (blob instanceof Blob && blob.size > 0) {
               bData = await readBlobAsDataUrl(blob);
             }
@@ -2793,6 +3095,17 @@
               setImageRegistryValue(item.cleanFn, bData);
               setImageRegistryValue(`/blog/images/${item.cleanFn}`, bData);
               setImageRegistryValue(`blog/images/${item.cleanFn}`, bData);
+              if (item.im && item.im.relativePath) {
+                setImageRegistryValue(item.im.relativePath, bData);
+              }
+              if (item.post && typeof item.post.coverImage === 'string' && extractMediaFilename(item.post.coverImage).toLowerCase() === item.cleanFn.toLowerCase()) {
+                setImageRegistryValue(item.post.coverImage, bData);
+              }
+              try {
+                if (window.CedarVirtualStorage && typeof window.CedarVirtualStorage.writeFile === 'function') {
+                  await window.CedarVirtualStorage.writeFile(`blog/images/${item.cleanFn}`, bData);
+                }
+              } catch (_) {}
               // Patch matching entries across all posts
               for (const d of draftsArr) {
                 if (!d || !Array.isArray(d.images)) continue;
@@ -2818,8 +3131,8 @@
         if (typeof window.renderDashboard === 'function') {
           try { window.renderDashboard(); } catch (_) {}
         }
-        if (typeof window.renderHomeDashboard === 'function') {
-          try { window.renderHomeDashboard(); } catch (_) {}
+        if (typeof window.renderHomeActivityStream === 'function') {
+          try { window.renderHomeActivityStream(); } catch (_) {}
         }
         if (window.currentView === 'editor' && typeof window.hydrateCanvasImages === 'function') {
           try {
@@ -2896,19 +3209,7 @@
         keys = [];
       }
 
-      if (isMonkeyMan && keys.length === 0) {
-        const seedRawItems = await fetchAdminCedarSeedItems();
-        if (!currentUser || String(currentUser.id) !== targetUid) return;
-        if (seedRawItems) {
-          updateGlobalIndicators('Saving...');
-          await uploadBatchedItemsToCedarCloud(seedRawItems, [], false);
-          if (!currentUser || String(currentUser.id) !== targetUid) return;
-          items = decodeChunkedItems(seedRawItems);
-          keys = Object.keys(items);
-        }
-      }
-
-      if (keys.length === 0) {
+      if (keys.length === 0 && !isMonkeyMan) {
         await wipeCedarLocalWorkspace({ resetInMemory: true });
         if (!currentUser || String(currentUser.id) !== targetUid) return;
         try {
@@ -3282,6 +3583,16 @@
         return true;
       });
 
+      let liveRecovered = false;
+      if (isMonkeyMan) {
+        const liveRec = await recoverMonkeyManWorkspaceFromLiveBlog(items, orderedPosts);
+        if (!currentUser || String(currentUser.id) !== targetUid) return;
+        if (liveRec && liveRec.recovered) {
+          orderedPosts = liveRec.posts;
+          liveRecovered = true;
+        }
+      }
+
       if (window.CedarStore && typeof window.CedarStore.hydrateFromList === 'function') {
         window.CedarStore.hydrateFromList(orderedPosts);
       } else {
@@ -3332,7 +3643,9 @@
       rerenderAllCedarViews();
       cancelAllPendingSyncTimers();
       setActiveWorkspaceOwner(targetUid);
-      snapshotCedarFingerprints(pulledKeysSet);
+      if (!liveRecovered && !identityRestored) {
+        snapshotCedarFingerprints(pulledKeysSet);
+      }
 
       localStorage.setItem(STORAGE_KEY_LAST_SYNC, String(Date.now()));
       updateGlobalIndicators('Synced');
@@ -3341,7 +3654,10 @@
       // Release pull lock before persisting any restored identity or healed media back to D1
       isPullingFromCloud = false;
 
-      if (identityRestored) {
+      if (liveRecovered) {
+        await pushCedarToCloud({ deltaOnly: false });
+        showTopBrowserPopup('Recovered latest SHEESH! posts and settings from live blog!', true);
+      } else if (identityRestored) {
         await pushCedarToCloud({ deltaOnly: true });
         showTopBrowserPopup("Restored SHEESH! blog name, logo, and Andy's profile!", true);
       }

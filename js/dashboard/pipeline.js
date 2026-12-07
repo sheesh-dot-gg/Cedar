@@ -238,14 +238,50 @@
         ? getPostFeaturedImage(post)
         : (typeof resolvePostImage === 'function' ? resolvePostImage(post.coverImage || post.featuredImage, post) : '');
 
-      if (resolvedCover) {
-        const mutedColor = (typeof getMutedCoverColor === 'function')
-          ? getMutedCoverColor(post.id || post.slug || post.title)
-          : '#27272a';
+      const isDirectRenderableUrl = (u) => Boolean(
+        u && (
+          u.startsWith('data:') ||
+          u.startsWith('blob:') ||
+          /^https?:\/\//i.test(u) ||
+          (window.Cedar && window.Cedar.isLocalServer)
+        )
+      );
+      const extractPipelineImgName = (val) => {
+        if (!val) return '';
+        if (typeof val === 'object') {
+          return extractPipelineImgName(val.filename || val.relativePath || val.src || val.url || '');
+        }
+        if (typeof val !== 'string') return '';
+        const s = val.trim();
+        if (!s || s.startsWith('data:') || s.startsWith('blob:')) return '';
+        const base = s.split('?')[0].split('#')[0].split('/').pop().split('\\').pop().trim();
+        return /\.(webp|png|jpe?g|gif|svg|avif|ico)$/i.test(base) ? base : '';
+      };
+      const pipelineCoverFilename = !post.coverImageRemoved
+        ? (
+            extractPipelineImgName(resolvedCover) ||
+            extractPipelineImgName(post.coverImage) ||
+            extractPipelineImgName(post.featuredImage) ||
+            extractPipelineImgName(post.coverImageOriginal) ||
+            extractPipelineImgName(post.images?.[0]) ||
+            ''
+          )
+        : '';
+
+      const mutedColor = (typeof getMutedCoverColor === 'function')
+        ? getMutedCoverColor(post.id || post.slug || post.title)
+        : '#27272a';
+      let needsAsyncCoverHydration = false;
+      if (isDirectRenderableUrl(resolvedCover)) {
         coverHtml = `
           <div class="card-cover-wrap" style="background-color: ${mutedColor};">
-            <img src="${escapeHtml(resolvedCover)}" alt="" class="card-cover-thumb" onerror="if (this.parentElement) this.parentElement.style.display='none';">
+            <img src="${escapeHtml(resolvedCover)}" alt="" class="card-cover-thumb">
           </div>
+        `;
+      } else if (pipelineCoverFilename) {
+        needsAsyncCoverHydration = true;
+        coverHtml = `
+          <div class="card-cover-wrap" style="background-color: ${mutedColor};"></div>
         `;
       }
 
@@ -282,6 +318,54 @@
           ${dateDisplay ? `<div class="card-date">${escapeHtml(dateDisplay)}</div>` : ''}
         </div>
       `;
+
+      const coverWrap = card.querySelector('.card-cover-wrap');
+      if (coverWrap) {
+        const hydratePipelineCoverAsync = async () => {
+          if (!pipelineCoverFilename || typeof window.resolveMediaBlob !== 'function') {
+            coverWrap.style.display = 'none';
+            return;
+          }
+          try {
+            const blob = await window.resolveMediaBlob(pipelineCoverFilename, {
+              filename: pipelineCoverFilename,
+              postSlug: post.slug || ''
+            }).catch(() => null);
+            if (blob && blob.size > 0) {
+              const reg = (window.imageRegistry && typeof window.imageRegistry.get === 'function')
+                ? (window.imageRegistry.get(pipelineCoverFilename) || window.imageRegistry.get(`/blog/images/${pipelineCoverFilename}`))
+                : null;
+              const usableUrl = (reg && reg.dataUrl && reg.dataUrl.startsWith('data:'))
+                ? reg.dataUrl
+                : URL.createObjectURL(blob);
+              coverWrap.innerHTML = '';
+              const imgEl = document.createElement('img');
+              imgEl.src = usableUrl;
+              imgEl.alt = '';
+              imgEl.className = 'card-cover-thumb';
+              coverWrap.appendChild(imgEl);
+              return;
+            }
+          } catch (_) {}
+          coverWrap.style.display = 'none';
+        };
+
+        if (needsAsyncCoverHydration) {
+          hydratePipelineCoverAsync();
+        } else {
+          const existingImg = coverWrap.querySelector('img.card-cover-thumb');
+          if (existingImg) {
+            existingImg.addEventListener('error', () => {
+              if (existingImg.dataset.recoveryAttempted) {
+                coverWrap.style.display = 'none';
+                return;
+              }
+              existingImg.dataset.recoveryAttempted = '1';
+              hydratePipelineCoverAsync();
+            });
+          }
+        }
+      }
     }
 
     card.addEventListener('click', async (e) => {

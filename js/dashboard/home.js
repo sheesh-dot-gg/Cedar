@@ -2213,8 +2213,10 @@
 
         // 3. Check window.imageRegistry
         if (typeof window !== 'undefined' && window.imageRegistry) {
+          const trimmedNoSlash = trimmed.replace(/^\/+/, '');
           const regKeys = [
             trimmed,
+            trimmedNoSlash,
             cleanNoPrefix,
             baseFilename,
             `/blog/images/${baseFilename}`,
@@ -2264,7 +2266,7 @@
                 if (res.startsWith('data:') || res.startsWith('blob:') || /^https?:\/\//i.test(res)) {
                   return res;
                 }
-                if (res.startsWith('/blog/images/') || res.startsWith('blog/images/') || res.startsWith('/images/') || res.startsWith('images/')) {
+                if ((window.Cedar && window.Cedar.isLocalServer) && (res.startsWith('/blog/images/') || res.startsWith('blog/images/') || res.startsWith('/images/') || res.startsWith('images/'))) {
                   return res;
                 }
               }
@@ -2298,14 +2300,16 @@
           } catch (e) {}
         }
 
-        // 6. Static local asset check
+        // 6. Static local asset check (only return relative /blog/images/ paths on local preview server)
         if (
           trimmed === 'images/Lamp.png' ||
           trimmed.startsWith('images/branding/') ||
-          trimmed.startsWith('/blog/images/') ||
-          trimmed.startsWith('blog/images/') ||
-          trimmed.startsWith('/images/') ||
-          trimmed.startsWith('images/')
+          ((window.Cedar && window.Cedar.isLocalServer) && (
+            trimmed.startsWith('/blog/images/') ||
+            trimmed.startsWith('blog/images/') ||
+            trimmed.startsWith('/images/') ||
+            trimmed.startsWith('images/')
+          ))
         ) {
           return trimmed;
         }
@@ -2445,27 +2449,100 @@
         </div>
       `;
 
-      // Async fallback from CedarVirtualStorage in case image was only stored as a blob in OPFS
-      if (!displayThumb) {
-        const possibleFilename = (targetDraft?.featuredImage || post.featuredImage || targetDraft?.coverImage || (targetDraft?.images?.[0]?.filename) || (post.images?.[0]?.filename) || '')
-          .replace(/^\/?(blog\/)?images\//, '').trim();
-        if (possibleFilename && typeof window !== 'undefined' && (window.CedarVirtualStorage || window.OutpostVirtualStorage) && typeof (window.CedarVirtualStorage || window.OutpostVirtualStorage).readBlob === 'function') {
-          (async () => {
-            try {
-              const b = await (window.CedarVirtualStorage || window.OutpostVirtualStorage).readBlob(`blog/images/${possibleFilename}`) ||
-                        await (window.CedarVirtualStorage || window.OutpostVirtualStorage).readBlob(possibleFilename);
-              if (b) {
-                const blobUrl = URL.createObjectURL(b);
-                const thumbBox = card.querySelector('.activity-post-featured-thumb');
-                if (thumbBox) {
-                  thumbBox.classList.remove('activity-post-thumb-fallback');
-                  thumbBox.removeAttribute('data-action');
-                  thumbBox.removeAttribute('data-src');
-                  thumbBox.innerHTML = `<img src="${blobUrl}" alt="${escapeHtml(title)}" loading="lazy">`;
-                }
-              }
-            } catch (err) {}
-          })();
+      const extractCandidateImgName = (val) => {
+        if (!val) return '';
+        if (typeof val === 'object') {
+          return extractCandidateImgName(val.filename || val.relativePath || val.src || val.url || '');
+        }
+        if (typeof val !== 'string') return '';
+        const s = val.trim();
+        if (!s || s.startsWith('data:') || s.startsWith('blob:')) return '';
+        const base = s.split('?')[0].split('#')[0].split('/').pop().split('\\').pop().trim();
+        return /\.(webp|png|jpe?g|gif|svg|avif|ico)$/i.test(base) ? base : '';
+      };
+      const possibleFilename = !hasExplicitEmptyCover
+        ? (
+            extractCandidateImgName(targetDraft?.coverImage) ||
+            extractCandidateImgName(targetDraft?.featuredImage) ||
+            extractCandidateImgName(targetDraft?.coverImageOriginal) ||
+            extractCandidateImgName(!targetDraft ? post.coverImage : '') ||
+            extractCandidateImgName(!targetDraft ? post.featuredImage : '') ||
+            extractCandidateImgName(targetDraft?.images?.[0]) ||
+            extractCandidateImgName(post.images?.[0]) ||
+            ''
+          )
+        : '';
+
+      const hydrateCardThumbAsync = async (thumbEl) => {
+        if (!thumbEl || !possibleFilename) return false;
+        try {
+          let blob = null;
+          const vStorage = (typeof window !== 'undefined') ? (window.CedarVirtualStorage || window.OutpostVirtualStorage) : null;
+          if (vStorage && typeof vStorage.readBlob === 'function') {
+            blob = await vStorage.readBlob(`blog/images/${possibleFilename}`).catch(() => null)
+              || await vStorage.readBlob(possibleFilename).catch(() => null);
+          }
+          if (!blob && typeof window !== 'undefined' && typeof window.resolveMediaBlob === 'function') {
+            blob = await window.resolveMediaBlob(possibleFilename, {
+              filename: possibleFilename,
+              postSlug: resolvedPostSlug
+            }).catch(() => null);
+          }
+          if (blob && blob.size > 0) {
+            const reg = (window.imageRegistry && typeof window.imageRegistry.get === 'function')
+              ? (window.imageRegistry.get(possibleFilename) || window.imageRegistry.get(`/blog/images/${possibleFilename}`))
+              : null;
+            const usableUrl = (reg && reg.dataUrl && reg.dataUrl.startsWith('data:'))
+              ? reg.dataUrl
+              : URL.createObjectURL(blob);
+            thumbEl.classList.remove('activity-post-thumb-fallback');
+            thumbEl.removeAttribute('data-action');
+            thumbEl.removeAttribute('data-src');
+            thumbEl.innerHTML = '';
+            const imgEl = document.createElement('img');
+            imgEl.src = usableUrl;
+            imgEl.alt = title;
+            imgEl.loading = 'lazy';
+            thumbEl.appendChild(imgEl);
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      };
+
+      const renderFallbackIconIntoThumb = (thumbEl) => {
+        if (!thumbEl) return;
+        thumbEl.classList.add('activity-post-thumb-fallback');
+        thumbEl.innerHTML = `
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <polyline points="14 2 14 8 20 8"></polyline>
+            <line x1="16" y1="13" x2="8" y2="13"></line>
+            <line x1="16" y1="17" x2="8" y2="17"></line>
+            <polyline points="10 9 9 9 8 9"></polyline>
+          </svg>
+        `;
+      };
+
+      // Async fallback from VirtualVault / live blog when thumbnail is not yet in memory
+      if (!displayThumb && !hasExplicitEmptyCover && possibleFilename) {
+        const thumbEl = card.querySelector('.activity-post-featured-thumb');
+        hydrateCardThumbAsync(thumbEl);
+      } else if (displayThumb) {
+        const thumbEl = card.querySelector('.activity-post-featured-thumb');
+        const thumbImg = thumbEl ? thumbEl.querySelector('img') : null;
+        if (thumbImg) {
+          thumbImg.addEventListener('error', async () => {
+            if (thumbImg.dataset.recoveryAttempted) {
+              renderFallbackIconIntoThumb(thumbEl);
+              return;
+            }
+            thumbImg.dataset.recoveryAttempted = '1';
+            const recovered = await hydrateCardThumbAsync(thumbEl);
+            if (!recovered) {
+              renderFallbackIconIntoThumb(thumbEl);
+            }
+          });
         }
       }
 

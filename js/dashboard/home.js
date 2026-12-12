@@ -1652,8 +1652,8 @@
                 ${dateDisplay} at ${timeDisplay}
               </span>
               ${relativeTime ? `<span class="future-relative-time">(${relativeTime})</span>` : ''}
-              <span>&bull;</span>
-              <span>By ${author}</span>
+              <span class="future-card-author-sep">&bull;</span>
+              <span class="future-card-author">By ${author}</span>
             </div>
           </div>
           <div class="future-card-actions">

@@ -58,7 +58,6 @@
             </button>
           </div>
           <button type="button" class="image-add-caption-btn" title="Add Caption">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
             <span>Add Caption</span>
           </button>
         </div>${hasCaption ? `
@@ -87,7 +86,6 @@
         </button>
       </div>
       <button type="button" class="image-add-caption-btn" data-index="${idx}" title="Add Caption">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
         <span>Add Caption</span>
       </button>` : '';
 
@@ -96,10 +94,7 @@
         return `<div class="custom-gallery-item gallery-slot-placeholder" data-index="${idx}" tabindex="0" title="Click to choose image, paste (Ctrl+V), or drag an image here">
           <button type="button" class="btn-cancel-placeholder" title="Cancel">&times;</button>
           <div class="gallery-placeholder-inner">
-            <div class="placeholder-icon-wrap">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-            </div>
-            <span class="placeholder-title">+ Add Image</span>
+            <span class="placeholder-title">Add Image</span>
             <button type="button" class="btn-slot-choose-media">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
               <span>Choose Media</span>
@@ -1304,11 +1299,11 @@
           capBtn.className = 'image-add-caption-btn';
           capBtn.title = 'Add Caption';
           capBtn.innerHTML = `
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
             <span>Add Caption</span>
           `;
           wrapper.appendChild(capBtn);
-        } else if (capBtns.length > 1) {
+        } else {
+          capBtns[0].querySelectorAll('svg').forEach(s => s.remove());
           for (let i = 1; i < capBtns.length; i++) {
             capBtns[i].remove();
           }
@@ -1425,12 +1420,12 @@
           capBtn.dataset.index = idx.toString();
           capBtn.title = 'Add Caption';
           capBtn.innerHTML = `
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
             <span>Add Caption</span>
           `;
           targetContainer.appendChild(capBtn);
         } else {
           capBtn.dataset.index = idx.toString();
+          capBtn.querySelectorAll('svg').forEach(s => s.remove());
         }
       });
 

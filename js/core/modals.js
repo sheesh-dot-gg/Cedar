@@ -65,7 +65,7 @@
             <span>${formatBytes(img.size)}</span>
           </div>
           <div class="img-card-actions">
-            <button type="button" class="img-card-btn btn-insert-mgr" title="Insert figure at cursor in text">+ Insert</button>
+            <button type="button" class="img-card-btn btn-insert-mgr" title="Insert figure at cursor in text">Insert</button>
             <button type="button" class="img-card-btn btn-cover-mgr" title="Set as Cover Image">★ Cover</button>
             <button type="button" class="img-card-btn btn-copy-path-mgr" title="Copy Path">Path</button>
             <button type="button" class="img-card-btn btn-download-mgr" title="Download sanitized file">📥</button>
@@ -76,7 +76,7 @@
       card.querySelector('.btn-insert-mgr').addEventListener('click', () => {
         const figHtml = (typeof createFigureHtml === 'function')
           ? createFigureHtml(img.dataUrl, img.relativePath, img.filename, 'Image', '', 'full')
-          : `<div class="captioned-image-container"><figure><div class="image-media-wrapper"><img src="${img.dataUrl}" data-original-src="${img.relativePath}" data-img-name="${img.filename}" alt="Image" loading="lazy"><button type="button" class="image-add-caption-btn" title="Add Caption"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg><span>Add Caption</span></button></div></figure></div>`;
+          : `<div class="captioned-image-container"><figure><div class="image-media-wrapper"><img src="${img.dataUrl}" data-original-src="${img.relativePath}" data-img-name="${img.filename}" alt="Image" loading="lazy"><button type="button" class="image-add-caption-btn" title="Add Caption"><span>Add Caption</span></button></div></figure></div>`;
         insertHtmlAtCursor(figHtml + '<p><br></p>');
         closeModal('modal-images');
         showToast(`Inserted ${img.filename} into post!`);

@@ -585,21 +585,6 @@ body.dark-mode .type-page,
   line-height: 1.2;
 }
 
-@media (max-width: 680px) {
-  .activity-card.activity-post-card {
-    flex-wrap: wrap;
-    gap: 0.75rem 1rem;
-  }
-  .activity-post-thumb-col {
-    width: 140px;
-    min-width: 140px;
-  }
-  .activity-post-featured-thumb {
-    width: 140px;
-    height: 78px;
-  }
-}
-
 /* Media Upload Batch Items */
 .activity-media-desc {
   font-size: 0.84rem;
@@ -1231,53 +1216,118 @@ body.dark-mode .type-page,
 
 /* =========================================================================
    HOME FEED MOBILE LAYOUT REWORK (<= 768px)
-   - Centered "Feed" title
-   - Centered "+ Add Milestone" button between search & filter bar
-   - Equal 1rem (16px) vertical padding/spacing on both sides of the button
+   - Feed title on the left, Add Milestone button to its right on row 1
+   - Full-width Search Feed bar on row 2
+   - Post cards: image on left, title & date stacked cleanly beside image, no author row
    ========================================================================= */
 @media (max-width: 768px) {
   #pane-home.dash-pane {
     gap: 0;
   }
   #pane-home .dash-pane-header.standardized-pane-header {
-    display: flex;
-    flex-direction: column;
-    gap: 0;
-    padding-bottom: 0;
-    margin-bottom: 0;
+    display: grid !important;
+    grid-template-columns: 1fr auto !important;
+    grid-template-rows: auto auto !important;
+    align-items: center !important;
+    row-gap: 0.75rem !important;
+    column-gap: 0.75rem !important;
+    padding: 0.5rem 0.5rem 0 0.5rem !important;
+    margin-bottom: 0 !important;
   }
   #pane-home .pane-header-left {
-    justify-content: center;
-    text-align: center;
-    width: 100%;
-    margin-bottom: 0.75rem;
+    grid-column: 1 !important;
+    grid-row: 1 !important;
+    width: auto !important;
+    justify-content: flex-start !important;
+    justify-self: start !important;
+    text-align: left !important;
+    margin: 0 !important;
   }
+  #pane-home .pane-header-left .dash-pane-title,
   #pane-home .dash-pane-title {
-    text-align: center;
-    width: 100%;
-  }
-  #pane-home .pane-header-center {
-    width: 100%;
-    margin-bottom: 0;
+    text-align: left !important;
+    width: auto !important;
+    margin: 0 !important;
   }
   #pane-home .pane-header-right {
-    justify-content: center;
-    display: flex;
-    width: 100%;
-    margin-top: 0.65rem;
-    margin-bottom: 0;
+    grid-column: 2 !important;
+    grid-row: 1 !important;
+    width: auto !important;
+    display: flex !important;
+    justify-content: flex-end !important;
+    justify-self: end !important;
+    margin: 0 !important;
   }
   #pane-home #btn-home-add-milestone {
-    margin: 0 auto;
+    margin: 0 !important;
+  }
+  #pane-home .pane-header-center {
+    grid-column: 1 / -1 !important;
+    grid-row: 2 !important;
+    width: 100% !important;
+    margin: 0 !important;
   }
   #pane-home .home-stream-container {
     padding-top: 0;
     margin-top: 0;
   }
 
-  /* Don't show subtext under the title of the post in mobile view */
-  .activity-post-subtitle {
+  /* Hide subtitle and redundant author info in mobile Feed view */
+  .activity-post-subtitle,
+  .activity-post-author-row,
+  .future-card-author-sep,
+  .future-card-author {
     display: none !important;
+  }
+
+  /* Post cards: thumbnail left, full-width title + date beside it */
+  .activity-card.activity-post-card {
+    display: grid;
+    grid-template-columns: 140px minmax(0, 1fr);
+    grid-template-rows: max-content 1fr;
+    column-gap: 0.85rem;
+    row-gap: 0.35rem;
+    align-items: start;
+    padding: 0.9rem 0.25rem;
+  }
+  .activity-card.activity-post-card .activity-post-thumb-col {
+    grid-column: 1;
+    grid-row: 1 / span 2;
+    width: 140px;
+    min-width: 140px;
+    padding-top: 0;
+  }
+  .activity-card.activity-post-card .activity-post-featured-thumb {
+    width: 140px;
+    height: 78px;
+  }
+  .activity-card.activity-post-card .activity-post-main-col {
+    grid-column: 2;
+    grid-row: 1;
+    width: auto;
+    min-width: 0;
+    order: 0;
+    padding-top: 0;
+    gap: 0;
+  }
+  .activity-card.activity-post-card .activity-post-title {
+    font-size: 0.98rem;
+    line-height: 1.32;
+    -webkit-line-clamp: 2;
+  }
+  .activity-card.activity-post-card .activity-meta-col {
+    grid-column: 2;
+    grid-row: 2;
+    order: 0;
+    margin-left: 0;
+    padding-top: 0;
+    text-align: left;
+    justify-content: flex-start;
+    align-self: start;
+  }
+  .activity-card.activity-post-card .activity-time {
+    font-size: 0.82rem;
+    line-height: 1.2;
   }
 }
 
